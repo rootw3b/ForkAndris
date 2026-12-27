@@ -49,12 +49,118 @@ local giftColor = Color3.fromRGB(255, 211, 128)
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 
+local function JsonDecode(str)
+    if HttpService then
+        local ok, res = pcall(HttpService.JSONDecode, HttpService, str)
+        if ok then return res end
+    end
+    local pos = 1
+    local function Skip() pos = string.match(str, "^%s*()", pos) end
+    local ParseValue
+    local function ParseString()
+        pos += 1
+        local out = {}
+        while pos <= #str do
+            local ch = string.sub(str, pos, pos)
+            if ch == '"' then pos += 1; return table.concat(out) end
+            if ch == "\\" then
+                pos += 1
+                local esc = string.sub(str, pos, pos)
+                local map = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
+                out[#out + 1] = map[esc] or esc
+                pos += 1
+            else
+                local nextPos = string.find(str, '["\\]', pos) or (#str + 1)
+                out[#out + 1] = string.sub(str, pos, nextPos - 1)
+                pos = nextPos
+            end
+        end
+    end
+    local function ParseArray()
+        pos += 1; Skip()
+        local arr = {}
+        if string.sub(str, pos, pos) == "]" then pos += 1; return arr end
+        while pos <= #str do
+            arr[#arr + 1] = ParseValue(); Skip()
+            local ch = string.sub(str, pos, pos)
+            if ch == "," then pos += 1; Skip() elseif ch == "]" then pos += 1; return arr else return arr end
+        end
+        return arr
+    end
+    local function ParseObject()
+        pos += 1; Skip()
+        local obj = {}
+        if string.sub(str, pos, pos) == "}" then pos += 1; return obj end
+        while pos <= #str do
+            if string.sub(str, pos, pos) ~= '"' then return obj end
+            local k = ParseString(); Skip()
+            if string.sub(str, pos, pos) ~= ":" then return obj end
+            pos += 1; Skip()
+            obj[k] = ParseValue(); Skip()
+            local ch = string.sub(str, pos, pos)
+            if ch == "," then pos += 1; Skip() elseif ch == "}" then pos += 1; return obj else return obj end
+        end
+        return obj
+    end
+    ParseValue = function()
+        Skip()
+        local ch = string.sub(str, pos, pos)
+        if ch == '"' then return ParseString()
+        elseif ch == "{" then return ParseObject()
+        elseif ch == "[" then return ParseArray()
+        elseif string.sub(str, pos, pos + 3) == "true" then pos += 4; return true
+        elseif string.sub(str, pos, pos + 4) == "false" then pos += 5; return false
+        elseif string.sub(str, pos, pos + 3) == "null" then pos += 4; return nil
+        else
+            local num = string.match(str, "^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+            if num and #num > 0 then pos += #num; return tonumber(num) end
+        end
+    end
+    local ok, res = pcall(ParseValue)
+    return if ok then res else nil
+end
+
+local function JsonEncode(val)
+    local t = type(val)
+    if t == "nil" then return "null"
+    elseif t == "boolean" then return val and "true" or "false"
+    elseif t == "number" then return (val == val and val ~= math.huge and val ~= -math.huge) and tostring(val) or "0"
+    elseif t == "string" then
+        local esc = string.gsub(val, '[\\"\n\r\t]', {["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t"})
+        return '"' .. esc .. '"'
+    elseif t == "table" then
+        local isArr, n = true, 0
+        for k in pairs(val) do
+            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then isArr = false; break end
+            if k > n then n = k end
+        end
+        if isArr then
+            for i = 1, n do if val[i] == nil then isArr = false; break end end
+        end
+        local parts = {}
+        if isArr then
+            for i = 1, n do parts[i] = JsonEncode(val[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            for k, v in pairs(val) do
+                if type(k) == "string" then
+                    parts[#parts + 1] = JsonEncode(k) .. ":" .. JsonEncode(v)
+                end
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    return "null"
+end
+_G.__vdJsonDecode = JsonDecode
+_G.__vdJsonEncode = JsonEncode
+
 local function FetchOffsets()
     local urls = {"https://offsets.imtheo.lol/" .. tostring(getrbxversion()) .. "/offsets.json", "https://offsets.imtheo.lol/offsets.json"}
     for _, url in urls do
         local body = httpget(url)
         if type(body) == "string" and string.sub(body, 1, 1) == "{" then
-            local decoded = HttpService:JSONDecode(body)
+            local decoded = JsonDecode(body)
             if type(decoded) == "table" and type(decoded.Offsets) == "table" then
                 pcall(writefile, "vd_offsets.json", body)
                 return decoded.Offsets
@@ -63,8 +169,8 @@ local function FetchOffsets()
     end
     local okRead, cached = pcall(readfile, "vd_offsets.json")
     if okRead and type(cached) == "string" and string.sub(cached, 1, 1) == "{" then
-        local okDecode, decoded = pcall(function() return HttpService:JSONDecode(cached) end)
-        if okDecode and type(decoded) == "table" and type(decoded.Offsets) == "table" then
+        local decoded = JsonDecode(cached)
+        if type(decoded) == "table" and type(decoded.Offsets) == "table" then
             print("[MatchaVD] offsets server unavailable, using cached offsets")
             return decoded.Offsets
         end
@@ -86,6 +192,13 @@ local primitivePositionOffset = tonumber(O.Primitive and O.Primitive.Position)
 local memoryReady = childrenStartOffset and childrenEndOffset and nameOffset and primitiveOffset and primitivePositionOffset and true or false
 
 local Players = game:GetService("Players")
+
+if type(_G.MatchaVDUnload) == "function" then
+    pcall(_G.MatchaVDUnload, "restarted")
+end
+if _G.MatchaUIWindows and _G.MatchaUIWindows["AndrisMatchaVD"] then
+    pcall(function() _G.MatchaUIWindows["AndrisMatchaVD"]:destroy() end)
+end
 
 local runId = tick()
 _G.MatchaVDRunId = runId
@@ -138,7 +251,8 @@ function guard.Problem()
 end
 
 function guard.Unload(reason)
-    _G.MatchaVDRunId = nil
+    if _G.MatchaVDRunId == runId then _G.MatchaVDRunId = nil end
+    if _G.MatchaVDUnload == guard.Unload then _G.MatchaVDUnload = nil end
     if _G.MatchaVDConnection then
         pcall(_G.MatchaVDConnection.Disconnect, _G.MatchaVDConnection)
         _G.MatchaVDConnection = nil
@@ -153,6 +267,7 @@ function guard.Unload(reason)
     if uiWindow then uiWindow:destroy() end
     print("[MatchaVD] unloaded: " .. tostring(reason))
 end
+_G.MatchaVDUnload = guard.Unload
 
 local function Valid(pointer)
     return pointer ~= nil and pointer > 0x10000 and pointer < 0x7FFFFFFFFFFF
@@ -1805,6 +1920,9 @@ do
         end
         if #addresses == 0 then lines[#lines + 1] = {Text = "none found", Color = style.TextColor} end
         lines[#lines + 1] = {Gap = true}
+        local giftCount = world.GiftCount or 0
+        lines[#lines + 1] = {Text = "Gifts left: " .. tostring(giftCount), Color = if giftCount > 0 then giftColor else style.Done}
+        lines[#lines + 1] = {Gap = true}
         lines[#lines + 1] = {Text = if world.KillerType ~= "" then "Killer: " .. world.KillerType else "Killer", Color = style.Heading}
         if not world.KillerCharacter then
             lines[#lines + 1] = {Text = "no killer found", Color = style.TextColor}
@@ -1957,35 +2075,68 @@ local UpdateGifts, RenderGifts
 do
     local gifts, marks = {}, {}
     local nextScan = 0
-    local scanInterval = .3
+    local scanInterval = .15
+    local giftMaxDistance = 1000
+    local giftMaxDistanceSq = giftMaxDistance * giftMaxDistance
+    local bgColor = Color3.fromRGB(15, 15, 18)
+    local giftMovingColor = Color3.fromRGB(255, 70, 70)
 
     local function IsGift(name)
         name = string.lower(name)
         return string.find(name, "gift", 1, true) and not string.find(name, "fake", 1, true) and not string.find(name, "emote", 1, true)
     end
 
-    -- position of a gift model: GiftHandle, else PrimaryPart, else first part
-    local function GiftPart(model)
-        local part = model:FindFirstChild("GiftHandle")
-        if part then return part end
+    -- position and half-height of a gift model: GiftHandle + MeshPart bounds
+    local function GiftInfo(model)
+        local handle = model:FindFirstChild("GiftHandle")
+        local fallback
+        local halfH = .78
         for _, child in model:GetChildren() do
             local class = child.ClassName
-            if class == "MeshPart" or class == "Part" or class == "UnionOperation" then return child end
+            if class == "MeshPart" then
+                if not fallback then fallback = child end
+                local size = child.Size
+                if size then halfH = math.max(halfH, size.Y * .5 + .14) end
+            elseif not fallback and (class == "Part" or class == "UnionOperation") then
+                fallback = child
+            end
         end
+        local part = handle or fallback
+        return part, part and part.Position, halfH
     end
 
-    local function AddFrom(container, found, depth)
+    local function AddGift(found, address, part, position, origin, halfH, carried)
+        if not position then return end
+        if origin then
+            local dx, dy, dz = position.X - origin.X, position.Y - origin.Y, position.Z - origin.Z
+            if dx * dx + dy * dy + dz * dz > giftMaxDistanceSq then return end
+        end
+        local prev = gifts[address]
+        local movingUntil = prev and prev.MovingUntil or 0
+        if prev then
+            local mx, my, mz = position.X - prev.X, position.Y - prev.Y, position.Z - prev.Z
+            if mx * mx + my * my + mz * mz > .0144 then movingUntil = tick() + .6 end
+        end
+        found[address] = {
+            Part = part,
+            X = position.X, Y = position.Y, Z = position.Z,
+            HalfH = halfH or .78,
+            Carried = carried == true,
+            MovingUntil = movingUntil,
+        }
+    end
+
+    local function AddFrom(container, found, depth, origin)
         for _, child in container:GetChildren() do
             if child.ClassName == "Model" then
                 if IsGift(child.Name) then
-                    local part = GiftPart(child)
-                    local position = part and part.Position
-                    if position then found[child.Address] = {X = position.X, Y = position.Y, Z = position.Z} end
+                    local part, position, halfH = GiftInfo(child)
+                    AddGift(found, child.Address, part, position, origin, halfH, false)
                 elseif depth > 0 then
-                    AddFrom(child, found, depth - 1)
+                    AddFrom(child, found, depth - 1, origin)
                 end
             elseif child.ClassName == "Folder" and depth > 0 then
-                AddFrom(child, found, depth - 1)
+                AddFrom(child, found, depth - 1, origin)
             end
         end
     end
@@ -1993,29 +2144,32 @@ do
     UpdateGifts = function(map, now)
         if now < nextScan then return end
         nextScan = now + scanInterval
+        local origin = world.LocalRoot and world.LocalRoot.Position
+        if not origin then
+            local camera = workspace.CurrentCamera
+            origin = camera and camera.CFrame.Position
+        end
         local found = {}
         -- every gift under the map's event folders (any folder name containing "gift")
         local christmas = map and map:FindFirstChild("Christmas")
         if christmas then
             for _, child in christmas:GetChildren() do
-                if child.ClassName == "Folder" and IsGift(child.Name) then AddFrom(child, found, 2) end
+                if child.ClassName == "Folder" and IsGift(child.Name) then AddFrom(child, found, 2, origin) end
             end
         end
         -- gifts that left the folder: loose in the map/workspace or carried by a player
-        if map then AddFrom(map, found, 0) end
-        AddFrom(workspace, found, 0)
+        if map then AddFrom(map, found, 0, origin) end
+        AddFrom(workspace, found, 0, origin)
         for _, player in Players:GetPlayers() do
             local character = player.Character
             if character then
                 for _, child in character:GetChildren() do
                     if child.ClassName == "Model" and IsGift(child.Name) then
-                        local part = GiftPart(child)
-                        local position = part and part.Position
-                        if position then found[child.Address] = {X = position.X, Y = position.Y, Z = position.Z} end
+                        local part, position, halfH = GiftInfo(child)
+                        AddGift(found, child.Address, part, position, origin, halfH, true)
                     elseif child.ClassName == "Tool" and IsGift(child.Name) then
                         local handle = child:FindFirstChild("Handle")
-                        local position = handle and handle.Position
-                        if position then found[child.Address] = {X = position.X, Y = position.Y, Z = position.Z} end
+                        AddGift(found, child.Address, handle, handle and handle.Position, origin, .78, true)
                     end
                 end
             end
@@ -2023,60 +2177,183 @@ do
         gifts = found
         local count = 0
         for _ in found do count += 1 end
+        world.GiftCount = count
         while #marks < count do
+            local outline = Drawing.new("Square")
+            outline.Thickness = 1
+            outline.Filled = false
+            outline.Transparency = .35
+            outline.ZIndex = 10
+            outline.Visible = false
+            local corners = {}
+            for c = 1, 8 do
+                local line = Drawing.new("Line")
+                line.Thickness = 1.6
+                line.Transparency = .95
+                line.ZIndex = 11
+                line.Visible = false
+                corners[c] = line
+                allDrawings[#allDrawings + 1] = line
+            end
+            local bg = Drawing.new("Circle")
+            bg.NumSides = 16
+            bg.Radius = 4.2
+            bg.Filled = true
+            bg.Color = bgColor
+            bg.Transparency = .85
+            bg.ZIndex = 12
+            bg.Visible = false
             local dot = Drawing.new("Circle")
             dot.NumSides = 16
-            dot.Radius = 3
-            dot.Thickness = 1
+            dot.Radius = 2.6
             dot.Filled = true
             dot.Transparency = 1
+            dot.ZIndex = 13
             dot.Visible = false
             local label = Drawing.new("Text")
             label.Text = ""
             label.Size = 12
             label.Center = true
             label.Outline = true
+            if textFont then label.Font = textFont end
+            label.ZIndex = 14
             label.Visible = false
+            allDrawings[#allDrawings + 1] = outline
+            allDrawings[#allDrawings + 1] = bg
             allDrawings[#allDrawings + 1] = dot
             allDrawings[#allDrawings + 1] = label
-            marks[#marks + 1] = {Dot = dot, Label = label, Visible = false}
+            marks[#marks + 1] = {Outline = outline, Corners = corners, Bg = bg, Dot = dot, Label = label, BoxVisible = false, DotVisible = false}
         end
     end
 
+    local function SetCorner(corners, index, x1, y1, x2, y2)
+        local line = corners[index]
+        line.From = Vector2.new(x1, y1)
+        line.To = Vector2.new(x2, y2)
+    end
+
+    local function SetBoxVisible(entry, show)
+        if entry.BoxVisible == show then return end
+        entry.BoxVisible = show
+        entry.Outline.Visible = show
+        for _, line in entry.Corners do line.Visible = show end
+    end
+
+    local function SetDotVisible(entry, show)
+        if entry.DotVisible == show then return end
+        entry.DotVisible = show
+        entry.Bg.Visible = show
+        entry.Dot.Visible = show
+        entry.Label.Visible = show
+    end
+
+    local giftKeyWasDown = false
+    local function PollGiftBind()
+        local window = uiWindow
+        if not window or window.Listening then giftKeyWasDown = false; return end
+        local key = window:get("vd_gift_kb")
+        local down = key ~= nil and key ~= 0 and isrbxactive() and iskeypressed(key) == true
+        if down and not giftKeyWasDown then
+            window:set("vd_gift", not window:get("vd_gift"))
+        end
+        giftKeyWasDown = down
+    end
+
     RenderGifts = function(visible)
+        PollGiftBind()
         local used = 0
         if visible then
+            local now = tick()
+            local centerX, centerY = frame.HalfWidth, frame.HalfHeight
+            local radiusX = math.max(40, centerX - 32)
+            local radiusY = math.max(40, centerY - 32)
             for _, gift in gifts do
-                local depth = (gift.X - frame.PX) * frame.LX + (gift.Y - frame.PY) * frame.LY + (gift.Z - frame.PZ) * frame.LZ
-                local x, y
-                if depth > .5 then x, y = Project(gift.X, gift.Y, gift.Z) end
-                local entry = x and y and marks[used + 1]
-                if entry then
-                    used += 1
-                    local dot, label = entry.Dot, entry.Label
-                    dot.Position = Vector2.new(x, y)
-                    label.Position = Vector2.new(x, y + 6)
-                    label.Text = tostring(math.floor(depth + .5)) .. "m"
-                    if entry.Color ~= giftColor then
-                        entry.Color = giftColor
-                        dot.Color = giftColor
-                        label.Color = giftColor
+                -- read live part position every frame so carried gifts move smoothly
+                if gift.Part then
+                    local ok, pos = pcall(function() return gift.Part.Position end)
+                    if ok and pos and math.abs(pos.X) < 1e6 and math.abs(pos.Y) < 1e6 and math.abs(pos.Z) < 1e6 then
+                        local mx, my, mz = pos.X - gift.X, pos.Y - gift.Y, pos.Z - gift.Z
+                        if mx * mx + my * my + mz * mz > .005 then
+                            gift.MovingUntil = now + .6
+                        end
+                        gift.X, gift.Y, gift.Z = pos.X, pos.Y, pos.Z
                     end
-                    if not entry.Visible then
-                        entry.Visible = true
-                        dot.Visible = true
-                        label.Visible = true
+                end
+                local dx, dy, dz = gift.X - frame.PX, gift.Y - frame.PY, gift.Z - frame.PZ
+                local distSq = dx * dx + dy * dy + dz * dz
+                if distSq <= giftMaxDistanceSq then
+                    local entry = marks[used + 1]
+                    if not entry then break end
+                    used += 1
+                    local dist = math.floor(math.sqrt(distSq) + .5)
+                    local isMoving = gift.Carried or now <= (gift.MovingUntil or 0)
+                    local color = if isMoving then giftMovingColor else giftColor
+                    if entry.Color ~= color then
+                        entry.Color = color
+                        entry.Outline.Color = color
+                        for _, line in entry.Corners do line.Color = color end
+                        entry.Dot.Color = color
+                        entry.Label.Color = color
+                    end
+                    local top, topVis = WorldToScreen(Vector3.new(gift.X, gift.Y + gift.HalfH, gift.Z))
+                    local bot, botVis = WorldToScreen(Vector3.new(gift.X, gift.Y - gift.HalfH, gift.Z))
+                    if topVis and botVis then
+                        local cx = (top.X + bot.X) * .5
+                        local height = math.max(14, bot.Y - top.Y)
+                        local width = math.max(18, height * .64)
+                        local left = cx - width * .5
+                        local right = left + width
+                        local bottomY = top.Y + height
+                        local arm = math.clamp(math.min(width, height) * .26, 5, 18)
+
+                        entry.Outline.Position = Vector2.new(left, top.Y)
+                        entry.Outline.Size = Vector2.new(width, height)
+                        local c = entry.Corners
+                        SetCorner(c, 1, left, top.Y + arm, left, top.Y)
+                        SetCorner(c, 2, left, top.Y, left + arm, top.Y)
+                        SetCorner(c, 3, right - arm, top.Y, right, top.Y)
+                        SetCorner(c, 4, right, top.Y, right, top.Y + arm)
+                        SetCorner(c, 5, left, bottomY - arm, left, bottomY)
+                        SetCorner(c, 6, left, bottomY, left + arm, bottomY)
+                        SetCorner(c, 7, right - arm, bottomY, right, bottomY)
+                        SetCorner(c, 8, right, bottomY, right, bottomY - arm)
+
+                        local mid = Vector2.new(cx, (top.Y + bottomY) * .5)
+                        entry.Bg.Radius = 4
+                        entry.Bg.Position = mid
+                        entry.Dot.Radius = 2.4
+                        entry.Dot.Position = mid
+                        entry.Label.Position = Vector2.new(cx, top.Y - 16)
+                        entry.Label.Text = string.format("GIFT · %dm", dist)
+                        SetBoxVisible(entry, true)
+                        SetDotVisible(entry, true)
+                    else
+                        -- off-screen gift: small dot on the edge of the screen
+                        SetBoxVisible(entry, false)
+                        local sx = dx * frame.RX + dy * frame.RY + dz * frame.RZ
+                        local sy = -(dx * frame.UX + dy * frame.UY + dz * frame.UZ)
+                        if math.abs(sx) < .001 and math.abs(sy) < .001 then sy = 1 end
+                        local scale = math.min(radiusX / math.max(math.abs(sx), .001), radiusY / math.max(math.abs(sy), .001))
+                        local edgeX = centerX + sx * scale
+                        local edgeY = centerY + sy * scale
+                        local len = math.sqrt(sx * sx + sy * sy)
+                        local ux, uy = sx / len, sy / len
+                        local edgePos = Vector2.new(edgeX, edgeY)
+                        entry.Bg.Radius = 4.8
+                        entry.Bg.Position = edgePos
+                        entry.Dot.Radius = 3
+                        entry.Dot.Position = edgePos
+                        entry.Label.Position = Vector2.new(edgeX - ux * 18, edgeY - uy * 18 - 6)
+                        entry.Label.Text = tostring(dist) .. "m"
+                        SetDotVisible(entry, true)
                     end
                 end
             end
         end
         for index = used + 1, #marks do
             local entry = marks[index]
-            if entry.Visible then
-                entry.Visible = false
-                entry.Dot.Visible = false
-                entry.Label.Visible = false
-            end
+            SetBoxVisible(entry, false)
+            SetDotVisible(entry, false)
         end
     end
 end
@@ -2227,7 +2504,7 @@ AddJob("Main", false, function()
             end
             if bAutoCrouch then UpdateAutoCrouch(tick()) else ReleaseCrouch() end
             if bZombieESP then UpdateZombiePositions() end
-            if bGiftESP then UpdateGifts(map, tick()) end
+            if bGiftESP or bInfoHud then UpdateGifts(map, tick()) end
             if bInfoHud then UpdateInfoHud(tick()) end
             if bWindowESP and map and restorePending then
                 restorePending = false
@@ -2263,7 +2540,7 @@ AddJob("Skill check", true, function()
     local version = tostring(getrbxversion())
     local saved = _G.MatchaVDSkillLayout
     local layout = saved and saved.Version == version and saved or nil
-    if not layout and version == "version-4ea8e85481e34f46" then layout = {Visible = 0x345, Rotation = 0x32C} end
+    if not layout and (version == "version-4ea8e85481e34f46" or version == "version-52ce6b53b208434f") then layout = {Visible = 0x345, Rotation = 0x32C} end
     local visibleOffsetUsed = layout and layout.Visible
     local guiRotationOffset = layout and layout.Rotation
     local candidates = {}
@@ -2292,7 +2569,9 @@ AddJob("Skill check", true, function()
                 anyVisible = true
                 local needle = memory_read("float", line.Address + candidate.Rotation)
                 local rise = candidate.Last and needle and Angle(needle - candidate.Last)
-                if rise and ((rise >= .2 and rise <= 40) or (rise >= 320 and rise <= 359.8)) then
+                if rise == 0 then
+                    -- same Roblox frame read twice (e.g. <60 FPS): keep current Rises count
+                elseif rise and ((rise >= .2 and rise <= 40) or (rise >= 320 and rise <= 359.8)) then
                     candidate.Rises += 1
                 else
                     candidate.Rises = 0
@@ -2301,6 +2580,7 @@ AddJob("Skill check", true, function()
                 if candidate.Rises >= 3 then
                     visibleOffsetUsed, guiRotationOffset = candidate.Visible, candidate.Rotation
                     _G.MatchaVDSkillLayout = {Version = version, Visible = visibleOffsetUsed, Rotation = guiRotationOffset}
+                    lastNeedle = needle or 0
                     print(string.format("[MatchaVD] skill check offsets: visible 0x%X, rotation 0x%X", visibleOffsetUsed, guiRotationOffset))
                     return true
                 end
@@ -2373,9 +2653,13 @@ AddJob("Skill check", true, function()
                     local hit = false
                     if zone and not pressed then
                         if step > 0 then
-                            hit = diff + step / 2 >= skillCheckAngle and diff <= 114
+                            -- lead by ~1.25 frames so input latency lands inside [102, 116] without skipping fast checks
+                            hit = diff + step * 1.25 >= 104 and diff <= 135
                         elseif step < 0 then
-                            hit = diff + step / 2 <= 110 and diff >= 102
+                            hit = diff + step * 1.25 <= 114 and diff >= 90
+                        elseif diff >= 104 and diff <= 115 then
+                            -- fallback if a frame hitch reset `step` right inside the perfect zone
+                            hit = true
                         end
                     end
                     if hit then
@@ -2535,13 +2819,13 @@ do
             saved[#saved + 1] = {Key = entry.key, Addr = string.format("%.0f", tonumber(entry.addr) or 0)}
         end
         if not isfolder(saveFolder) then makefolder(saveFolder) end
-        writefile(saveFile, HttpService:JSONEncode({JobId = game.JobId, Entries = saved}))
+        if HttpService then pcall(function() writefile(saveFile, HttpService:JSONEncode({JobId = game.JobId, Entries = saved})) end) end
     end
 
     local function LoadEntries()
         if not isfile(saveFile) then return nil end
-        local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(saveFile))
-        if not ok or type(data) ~= "table" or data.JobId ~= game.JobId or type(data.Entries) ~= "table" then return nil end
+        local data = JsonDecode(readfile(saveFile))
+        if type(data) ~= "table" or data.JobId ~= game.JobId or type(data.Entries) ~= "table" then return nil end
         local list, found = {}, {}
         for _, item in data.Entries do
             local addr = tonumber(item.Addr)
@@ -2633,6 +2917,117 @@ if uiSource == "" and isfile("MatchaUI.lua") then uiSource = readfile("MatchaUI.
 if uiSource ~= "" then
     -- UIlib.lua shadows `open` in DrawPopup for color pickers, dropping `open.Anim` (causes nil <= 0 at line 563)
     uiSource = string.gsub(uiSource, "H = open%.H}", "H = open.H, Anim = open.Anim}", 1)
+    -- rename Menu section to Config and use pure-Luau JSON fallback when HttpService is nil
+    uiSource = string.gsub(uiSource, 'self:tab%("Settings"%):section%("Menu"%)', 'self:tab("Settings"):section("Config")', 1)
+    uiSource = string.gsub(uiSource, "pcall%(HttpService%.JSONDecode, HttpService, readfile%(path%)%)", "pcall(_G.__vdJsonDecode, readfile(path))", 1)
+    uiSource = string.gsub(uiSource, "pcall%(HttpService%.JSONEncode, HttpService, data%)", "pcall(_G.__vdJsonEncode, data)", 1)
+    uiSource = string.gsub(uiSource, 'local version = "V" .. tostring%(self%.Version%)', 'local version = tostring(self.Version)', 1)
+    -- add scrollbar (drag/click/arrow keys) when a section's controls exceed the panel height
+    uiSource = string.gsub(uiSource,
+        'elseif drag%.Kind == "slider" then',
+        'elseif drag.Kind == "scroll" then\n        drag.Section.Scroll = math.clamp((m.Y - drag.Y) / math.max(drag.H, 1), 0, 1) * drag.Max\n    elseif drag.Kind == "slider" then',
+        1)
+    local oldSectionBlock = [[    local section = tab.Sections[tab.Current]
+    local count = 0
+    if section then
+        local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
+        self.DrawAlpha = self.Alpha * switch
+        local rx, rw, ry, bottom = cx + 12, cw - 24, py + 8 + (1 - switch) * 10, py + ph - 6
+        local blocked = self.Blocked
+        for _, c in section.Controls do
+            local shown = not c.Show or c.Show(self)
+            if shown then count += 1 end
+            if c.SeenFrame ~= self.Frame - 1 then c.Appear = nil end
+            c.SeenFrame = self.Frame
+            c.Appear = Approach(c.Appear, if shown then 1 else 0, self.Dt, 16)
+            if c.Appear > 0 then
+                local e = EaseOut(c.Appear)
+                local height = controlHeights[c.Type] or 28
+                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
+                if ry + height <= bottom then
+                    local centreY = ry + height / 2
+                    self.DrawAlpha = self.Alpha * switch * e
+                    if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
+                    self.Blocked = blocked or not shown or e < 1
+                    drawers[c.Type](self, c, rx, ry, rw)
+                    self.RowScale = nil
+                end
+                ry += (height + 4) * e
+            end
+        end
+        self.Blocked = blocked
+        self.DrawAlpha = self.Alpha
+    end]]
+    local newSectionBlock = [[    local section = tab.Sections[tab.Current]
+    local count = 0
+    if section then
+        local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
+        self.DrawAlpha = self.Alpha * switch
+        local totalH = 0
+        for _, c in section.Controls do
+            local shown = not c.Show or c.Show(self)
+            if shown then count += 1 end
+            if c.SeenFrame ~= self.Frame - 1 then c.Appear = nil end
+            c.SeenFrame = self.Frame
+            c.Appear = Approach(c.Appear, if shown then 1 else 0, self.Dt, 16)
+            if c.Appear > 0 then
+                local e = EaseOut(c.Appear)
+                local height = controlHeights[c.Type] or 28
+                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
+                totalH += (height + 4) * e
+            end
+        end
+        local viewH = math.max(ph - 14, 1)
+        local maxScroll = math.max(0, totalH - viewH)
+        section.Scroll = math.clamp(section.Scroll or 0, 0, maxScroll)
+        if maxScroll > 0 and not self.Blocked and self:Hover(cx, py, cw, ph) then
+            if iskeypressed(0x28) then section.Scroll = math.min(maxScroll, section.Scroll + 260 * self.Dt) end
+            if iskeypressed(0x26) then section.Scroll = math.max(0, section.Scroll - 260 * self.Dt) end
+        end
+        local rx, rw = cx + 12, cw - (if maxScroll > 0 then 32 else 24)
+        local ry, bottom = py + 8 + (1 - switch) * 10 - section.Scroll, py + ph - 6
+        local blocked = self.Blocked
+        for _, c in section.Controls do
+            if c.Appear and c.Appear > 0 then
+                local shown = not c.Show or c.Show(self)
+                local e = EaseOut(c.Appear)
+                local height = controlHeights[c.Type] or 28
+                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
+                if ry >= py + 2 and ry + height <= bottom then
+                    local centreY = ry + height / 2
+                    self.DrawAlpha = self.Alpha * switch * e
+                    if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
+                    self.Blocked = blocked or not shown or e < 1
+                    drawers[c.Type](self, c, rx, ry, rw)
+                    self.RowScale = nil
+                end
+                ry += (height + 4) * e
+            end
+        end
+        self.Blocked = blocked
+        self.DrawAlpha = self.Alpha
+        if maxScroll > 0 then
+            local trackX, trackY, trackH = cx + cw - 8, py + 6, math.max(ph - 12, 10)
+            local thumbH = math.max(20, trackH * (viewH / totalH))
+            local frac = section.Scroll / maxScroll
+            local thumbY = trackY + (trackH - thumbH) * frac
+            local dragging = self.Drag and self.Drag.Kind == "scroll" and self.Drag.Section == section
+            local hovering = not blocked and self:Hover(trackX - 6, trackY, 14, trackH)
+            self:Rect(trackX, trackY, 4, trackH, theme.Main, 2, 102, true, .6)
+            self:Rect(trackX, thumbY, 4, thumbH, if dragging or hovering then theme.Accent else theme.Off, 2, 103)
+            if not blocked and self.Mouse.Clicked and hovering then
+                local clickFrac = math.clamp((self.Mouse.Y - trackY - thumbH * .5) / math.max(trackH - thumbH, 1), 0, 1)
+                section.Scroll = clickFrac * maxScroll
+                self.Drag = {Kind = "scroll", Section = section, Y = trackY + thumbH * .5, H = math.max(trackH - thumbH, 1), Max = maxScroll}
+            end
+        end
+    end]]
+    do
+        local idx = string.find(uiSource, oldSectionBlock, 1, true)
+        if idx then
+            uiSource = string.sub(uiSource, 1, idx - 1) .. newSectionBlock .. string.sub(uiSource, idx + #oldSectionBlock)
+        end
+    end
     loadstring(uiSource)()
 end
 local UILib = _G.MatchaUILib
@@ -2650,7 +3045,7 @@ if UILib and UILib.Theme then
     theme.AccentBright = Color3.fromRGB(180, 180, 180) -- #b4b4b4
 end
 if UILib then
-    local window = UILib.new({Title = "Andris", Subtitle = "Violence District", Version = "2.0", Folder = "AndrisMatchaVD", Footer = "Matcha", BlockInput = true})
+    local window = UILib.new({Title = "Andris", Subtitle = "Violence District", Version = "Fork", Folder = "AndrisMatchaVD", Footer = "", BlockInput = true})
     uiWindow = window
     -- a saved window position can end up off-screen (menu looks hidden): pull it back in
     do
@@ -2705,8 +3100,11 @@ if UILib then
     esp:toggle({Name = "Bear trap ESP", Flag = "vd_trap", Default = bTrapESP, Callback = Bool(function(v) bTrapESP = v end)})
     esp:toggle({Name = "Cure zombie skeleton ESP", Flag = "vd_zombie", Default = bZombieESP, Callback = Bool(function(v) bZombieESP = v end)})
     esp:toggle({Name = "Gift ESP", Flag = "vd_gift", Default = bGiftESP, Callback = Bool(function(v) bGiftESP = v end)})
-    esp:toggle({Name = "Veil dagger trajectory", Flag = "vd_dagger2", Default = bDaggerTrajectory, Callback = Bool(function(v) bDaggerTrajectory = v end)})
-    esp:toggle({Name = "Info HUD", Flag = "vd_hud", Default = bInfoHud, Callback = Bool(function(v) bInfoHud = v end)})
+    esp:keybind({Name = "Gift ESP bind", Flag = "vd_gift_kb", Default = 0})
+
+    local hudSec = visualTab:section("HUD")
+    hudSec:toggle({Name = "Info HUD", Flag = "vd_hud", Default = bInfoHud, Callback = Bool(function(v) bInfoHud = v end)})
+    hudSec:toggle({Name = "Veil dagger trajectory", Flag = "vd_dagger2", Default = bDaggerTrajectory, Callback = Bool(function(v) bDaggerTrajectory = v end)})
 
     local highlighting = visualTab:section("Highlighting")
     highlighting:slider({Name = "Highlight render distance", Flag = "vd_hl_dist", Min = 25, Max = 1000, Step = 25, Default = highlightDistance, Callback = function(v)
@@ -2734,6 +3132,56 @@ if UILib then
     end})
 
     window:start()
+
+    local settingsTab = window.Tabs[#window.Tabs]
+    local cfg = settingsTab and settingsTab.Sections[1]
+    if cfg then
+        cfg:label("Your config saves and loads automatically.")
+    end
+    if settingsTab and UILib.Theme then
+        local theme = UILib.Theme
+        local presets = {
+            Monochrome = {
+                Main = Color3.fromRGB(13, 13, 13), Panel = Color3.fromRGB(27, 27, 27), Hover = Color3.fromRGB(41, 41, 41),
+                Off = Color3.fromRGB(64, 64, 64), Disabled = Color3.fromRGB(87, 87, 87), Sub = Color3.fromRGB(114, 114, 114),
+                Accent = Color3.fromRGB(135, 135, 135), Text = Color3.fromRGB(155, 155, 155), AccentBright = Color3.fromRGB(180, 180, 180),
+            },
+            Gruvbox = {
+                Main = Color3.fromRGB(29, 32, 33), Panel = Color3.fromRGB(50, 48, 47), Hover = Color3.fromRGB(62, 59, 57),
+                Off = Color3.fromRGB(80, 73, 69), Disabled = Color3.fromRGB(102, 92, 84), Sub = Color3.fromRGB(168, 153, 132),
+                Accent = Color3.fromRGB(181, 148, 255), Text = Color3.fromRGB(235, 219, 178), AccentBright = Color3.fromRGB(206, 184, 255),
+            },
+            ["Zero Dark"] = {
+                Main = Color3.fromRGB(14, 14, 18), Panel = Color3.fromRGB(22, 22, 28), Hover = Color3.fromRGB(32, 32, 40),
+                Off = Color3.fromRGB(48, 48, 60), Disabled = Color3.fromRGB(90, 90, 108), Sub = Color3.fromRGB(145, 145, 165),
+                Accent = Color3.fromRGB(230, 145, 185), Text = Color3.fromRGB(235, 235, 245), AccentBright = Color3.fromRGB(255, 175, 210),
+            },
+            Midnight = {
+                Main = Color3.fromRGB(10, 14, 22), Panel = Color3.fromRGB(18, 24, 36), Hover = Color3.fromRGB(28, 36, 52),
+                Off = Color3.fromRGB(45, 58, 82), Disabled = Color3.fromRGB(78, 92, 118), Sub = Color3.fromRGB(130, 148, 175),
+                Accent = Color3.fromRGB(100, 165, 255), Text = Color3.fromRGB(225, 235, 250), AccentBright = Color3.fromRGB(145, 195, 255),
+            },
+        }
+        local themeSec = settingsTab:section("Theme")
+        local applyingPreset = false
+        themeSec:dropdown({Name = "Theme preset", Flag = "vd_theme_preset", Values = {"Monochrome", "Gruvbox", "Zero Dark", "Midnight"}, Default = "Monochrome", Callback = function(name)
+            local p = presets[name]
+            if not p then return end
+            applyingPreset = true
+            for k, col in pairs(p) do
+                theme[k] = col
+                window:set("vd_th_" .. k, col)
+            end
+            applyingPreset = false
+        end})
+        for _, key in {"Main", "Panel", "Hover", "Off", "Accent", "AccentBright", "Text", "Sub", "Disabled"} do
+            themeSec:color({Name = key, Flag = "vd_th_" .. key, Default = theme[key], Callback = function(c)
+                theme[key] = c
+            end})
+            local savedCol = window:get("vd_th_" .. key)
+            if savedCol then theme[key] = savedCol end
+        end
+    end
 else
     print("[MatchaVD] UI library failed to load, running without a menu")
 end
