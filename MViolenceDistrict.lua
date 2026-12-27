@@ -2653,10 +2653,10 @@ AddJob("Skill check", true, function()
                     local hit = false
                     if zone and not pressed then
                         if step > 0 then
-                            -- lead by ~1.25 frames so input latency lands inside [102, 116] without skipping fast checks
-                            hit = diff + step * 1.25 >= 104 and diff <= 135
+                            -- target center of [102, 116] with a small lead so high-FPS clients don't press early
+                            hit = diff + step * .35 >= 108 and diff <= 135
                         elseif step < 0 then
-                            hit = diff + step * 1.25 <= 114 and diff >= 90
+                            hit = diff + step * .35 <= 110 and diff >= 90
                         elseif diff >= 104 and diff <= 115 then
                             -- fallback if a frame hitch reset `step` right inside the perfect zone
                             hit = true
