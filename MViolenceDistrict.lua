@@ -2653,13 +2653,9 @@ AddJob("Skill check", true, function()
                     local hit = false
                     if zone and not pressed then
                         if step > 0 then
-                            -- target center of [102, 116] with a small lead so high-FPS clients don't press early
-                            hit = diff + step * .35 >= 108 and diff <= 135
+                            hit = diff + step / 2 >= skillCheckAngle and diff <= 114
                         elseif step < 0 then
-                            hit = diff + step * .35 <= 110 and diff >= 90
-                        elseif diff >= 104 and diff <= 115 then
-                            -- fallback if a frame hitch reset `step` right inside the perfect zone
-                            hit = true
+                            hit = diff + step / 2 <= 110 and diff >= 100
                         end
                     end
                     if hit then
