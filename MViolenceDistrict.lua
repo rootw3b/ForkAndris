@@ -18,6 +18,16 @@ local daggerEndColor = Color3.fromRGB(255, 80, 80)
 local bTrapESP = false
 local bZombieESP = false
 local bAutoCrouch = false
+local VD = {}
+VD.bAutoParry = false
+VD.bSkillLog = false
+VD.bSkillRandomDelay = true
+function VD.SkillLog(...)
+    if VD.bSkillLog then print("[MatchaVD][skill] " .. string.format(...)) end
+end
+VD.bShowParryRange = false
+VD.parryRangeColor = Color3.fromRGB(0, 255, 170)
+VD.parryAttackColor = Color3.fromRGB(255, 70, 70)
 local bInfoHud = false
 local bKickedColor = true
 local bHighlightFill = true
@@ -155,43 +165,206 @@ end
 _G.__vdJsonDecode = JsonDecode
 _G.__vdJsonEncode = JsonEncode
 
+-- Built-in offsets (no external server). Verified live on version-52ce6b53b208434f.
+-- Animator.ActiveAnimations moves between Roblox builds, so it is re-verified/auto-detected at runtime (see VD.VerifyAnimationOffset).
 local function FetchOffsets()
-    local urls = {"https://offsets.imtheo.lol/" .. tostring(getrbxversion()) .. "/offsets.json", "https://offsets.imtheo.lol/offsets.json"}
-    for _, url in urls do
-        local body = httpget(url)
-        if type(body) == "string" and string.sub(body, 1, 1) == "{" then
-            local decoded = JsonDecode(body)
-            if type(decoded) == "table" and type(decoded.Offsets) == "table" then
-                pcall(writefile, "vd_offsets.json", body)
-                return decoded.Offsets
-            end
-        end
-    end
-    local okRead, cached = pcall(readfile, "vd_offsets.json")
-    if okRead and type(cached) == "string" and string.sub(cached, 1, 1) == "{" then
-        local decoded = JsonDecode(cached)
-        if type(decoded) == "table" and type(decoded.Offsets) == "table" then
-            print("[MatchaVD] offsets server unavailable, using cached offsets")
-            return decoded.Offsets
-        end
-    end
-    print("[MatchaVD] couldn't load offsets, memory features off")
-    return {}
+    return {
+        Animator = {ActiveAnimations = 2368},
+        AnimationTrack = {Animation = 160, TimePosition = 192},
+        Misc = {AnimationId = 168},
+        Instance = {ChildrenStart = 112, ChildrenEnd = 8},
+        BasePart = {Primitive = 376},
+        Primitive = {Position = 212},
+        GuiObject = {Visible = 1837, Rotation = 208},
+    }
 end
-
 local O = FetchOffsets()
 local visibleOffset = 0x345
 local activeAnimationsOffset = tonumber(O.Animator and O.Animator.ActiveAnimations)
 local trackAnimationOffset = tonumber(O.AnimationTrack and O.AnimationTrack.Animation)
+local trackTimePosOffset = tonumber(O.AnimationTrack and O.AnimationTrack.TimePosition) or 0xC0
 local animationIdOffset = tonumber(O.Misc and O.Misc.AnimationId)
 local childrenStartOffset = tonumber(O.Instance and O.Instance.ChildrenStart)
 local childrenEndOffset = tonumber(O.Instance and O.Instance.ChildrenEnd)
 local nameOffset = 0x68
 local primitiveOffset = tonumber(O.BasePart and O.BasePart.Primitive)
 local primitivePositionOffset = tonumber(O.Primitive and O.Primitive.Position)
+
+-- Auto-healing offsets: each offset is checked against the live game API (child counts, part positions)
+-- and re-discovered by scanning memory when a Roblox update shifts it. Results are cached per Roblox version.
+do
+    local function ValidPtr(p) return type(p) == "number" and p > 0x10000 and p < 0x7FFFFFFFFFFF end
+    local okVersion, version = pcall(getrbxversion)
+    version = tostring(okVersion and version or "?")
+    local cacheName = "vd_offsets_auto.json"
+    local cache
+    do
+        local okRead, raw = pcall(readfile, cacheName)
+        local decoded = okRead and type(raw) == "string" and JsonDecode(raw)
+        if type(decoded) == "table" and decoded.Version == version then cache = decoded end
+    end
+    local function Save(key, value)
+        cache = cache or {Version = version}
+        cache[key] = value
+        pcall(writefile, cacheName, _G.__vdJsonEncode(cache))
+    end
+    if cache then
+        childrenStartOffset = tonumber(cache.ChildrenStart) or childrenStartOffset
+        childrenEndOffset = tonumber(cache.ChildrenEnd) or childrenEndOffset
+        primitiveOffset = tonumber(cache.Primitive) or primitiveOffset
+        primitivePositionOffset = tonumber(cache.PrimitivePosition) or primitivePositionOffset
+        activeAnimationsOffset = tonumber(cache.ActiveAnimations) or activeAnimationsOffset
+    end
+    _G.__vdSaveOffset = Save
+
+    local function ChildCountAt(instance, startOffset, endOffset)
+        local container = memory_read("uintptr_t", instance.Address + startOffset)
+        if not ValidPtr(container) then return nil end
+        local first, last = memory_read("uintptr_t", container), memory_read("uintptr_t", container + endOffset)
+        if not ValidPtr(first) or not ValidPtr(last) or last < first then return nil end
+        return (last - first) / 16
+    end
+
+    local okLocal, localPlayer = pcall(function() return game:GetService("Players").LocalPlayer end)
+    local character = okLocal and localPlayer and localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if character and root then
+        local playersService = game:GetService("Players")
+        local wanted, wantedPlayers = #character:GetChildren(), #playersService:GetChildren()
+        if not (childrenStartOffset and childrenEndOffset and ChildCountAt(character, childrenStartOffset, childrenEndOffset) == wanted) then
+            local found = false
+            for start = 0, 0x200, 8 do
+                for finish = 8, 0x20, 8 do
+                    if ChildCountAt(character, start, finish) == wanted and ChildCountAt(playersService, start, finish) == wantedPlayers then
+                        childrenStartOffset, childrenEndOffset, found = start, finish, true
+                        Save("ChildrenStart", start); Save("ChildrenEnd", finish)
+                        print(string.format("[MatchaVD] Instance.ChildrenStart auto-detected: 0x%X (end +0x%X)", start, finish))
+                        break
+                    end
+                end
+                if found then break end
+            end
+            if not found then print("[MatchaVD] could not auto-detect Instance.Children offsets") end
+        end
+        local function PositionMatches(primitiveOff, positionOff)
+            local prim = memory_read("uintptr_t", root.Address + primitiveOff)
+            if not ValidPtr(prim) then return false end
+            local pos = root.Position
+            local x, y, z = memory_read("float", prim + positionOff), memory_read("float", prim + positionOff + 4), memory_read("float", prim + positionOff + 8)
+            return x ~= nil and y ~= nil and z ~= nil and math.abs(x - pos.X) < .5 and math.abs(y - pos.Y) < .5 and math.abs(z - pos.Z) < .5
+        end
+        if not (primitiveOffset and primitivePositionOffset and PositionMatches(primitiveOffset, primitivePositionOffset)) then
+            local found = false
+            for primOff = 0, 0x300, 8 do
+                if ValidPtr(memory_read("uintptr_t", root.Address + primOff)) then
+                    for posOff = 0, 0x400, 4 do
+                        if PositionMatches(primOff, posOff) then
+                            primitiveOffset, primitivePositionOffset, found = primOff, posOff, true
+                            Save("Primitive", primOff); Save("PrimitivePosition", posOff)
+                            print(string.format("[MatchaVD] BasePart.Primitive auto-detected: 0x%X, Primitive.Position 0x%X", primOff, posOff))
+                            break
+                        end
+                    end
+                end
+                if found then break end
+            end
+            if not found then print("[MatchaVD] could not auto-detect Primitive offsets") end
+        end
+    end
+end
 local memoryReady = childrenStartOffset and childrenEndOffset and nameOffset and primitiveOffset and primitivePositionOffset and true or false
 
 local Players = game:GetService("Players")
+VD.attackAnimations = {
+    ["129626174716003"] = {Name = "Slasher"},
+    ["135002183282873"] = {Name = "Cure"},
+    ["125430111937587"] = {Name = "Abysswalker"},
+    ["104540716539347"] = {Name = "Killer special"},
+    ["93902163029544"] = {Name = "Killer"},
+    ["83333467665074"] = {Name = "Butcher"},
+    ["105374834496520"] = {Name = "Masked bat"},
+    ["115244153053858"] = {Name = "Masked knife"},
+    ["117042998468241"] = {Name = "Stalker"},
+    ["108286715411226"] = {Name = "Stalker lunge"},
+    ["84926129581106"] = {Name = "Veil"},
+    ["113255068724446"] = {Name = "Hidden"},
+    ["74968262036854"] = {Name = "Slash 2"},
+    ["110355011987939"] = {Name = "Slash 3"},
+    ["139369275981139"] = {Name = "Slash 4"},
+    ["132817836308238"] = {Name = "Slash 5"},
+    ["129784271201071"] = {Name = "Heavy 1"},
+    ["133963973694098"] = {Name = "Heavy 2"},
+    ["111920872708571"] = {Name = "Attack 10"},
+    ["78432063483146"] = {Name = "Attack 11"},
+    ["118907603246885"] = {Name = "Attack 12"},
+    ["138720291317243"] = {Name = "Attack 13"},
+    ["130593238885843"] = {Name = "Attack 15"},
+    ["122812055447896"] = {Name = "Attack 16"},
+    ["78935059863801"] = {Name = "Attack 17"},
+    ["121216847022485"] = {Name = "Attack 19"},
+}
+VD.ignoreAnimations = {
+    ["74532620598483"] = true, ["96199016084581"] = true, ["87833180786200"] = true,
+    ["4764828935"] = true, ["4611813021"] = true, ["4639817538"] = true,
+    ["6786106507"] = true, ["180435571"] = true, ["7479225627"] = true,
+    ["7261701036"] = true, ["9377853166"] = true, ["9377852354"] = true,
+    ["9377851344"] = true, ["6789165310"] = true, ["6789231619"] = true,
+}
+VD.learnedAttacks = {}
+do
+    local ok, raw = pcall(readfile, "vd_learned_attacks.json")
+    local decoded = ok and type(raw) == "string" and JsonDecode(raw)
+    if type(decoded) == "table" then
+        for id, name in decoded do
+            if type(id) == "string" and type(name) == "string" and not VD.ignoreAnimations[id] then
+                VD.learnedAttacks[id] = name
+                if not VD.attackAnimations[id] then VD.attackAnimations[id] = {Name = name} end
+            end
+        end
+    end
+end
+function VD.LearnAttack(id, killerType)
+    if not id or id == "" or VD.attackAnimations[id] or VD.ignoreAnimations[id] then return end
+    local label = tostring(killerType or "Killer") .. " (auto)"
+    VD.attackAnimations[id] = {Name = label}
+    VD.learnedAttacks[id] = label
+    pcall(writefile, "vd_learned_attacks.json", _G.__vdJsonEncode(VD.learnedAttacks))
+    print(string.format("[MatchaVD][parry] auto-learned attack: %s (%s)", id, label))
+end
+VD.attackDefaults = {Windup = 0, Linger = .8, Height = 7}
+VD.parrySafety = .1
+VD.localRadius = 1.5
+VD.localHalfHeight = 2.5
+VD.parryCooldown = 1
+VD.parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = .3, ViewAngle = 150, KeyOn = false, WasDown = false}
+function VD.parryTuning.Key()
+    local key = uiWindow and uiWindow:get("vd_parry_kb")
+    return if key and key ~= 0 then key else nil
+end
+function VD.parryTuning.Poll()
+    local tuning = VD.parryTuning
+    local key = tuning.Key()
+    if key == nil then tuning.Down = false return end
+    local down = false
+    if uiWindow then
+        local ok, held = pcall(uiWindow.keyHeld, uiWindow, "vd_parry_kb")
+        down = ok and held == true
+    end
+    if not down and type(key) == "number" then down = iskeypressed(key) == true end
+    tuning.Down = down
+    if down and not tuning.WasDown then tuning.KeyOn = not tuning.KeyOn end
+    tuning.WasDown = down
+end
+function VD.parryTuning.Active()
+    local tuning = VD.parryTuning
+    if tuning.Key() == nil then return true end
+    if tuning.Hold then return tuning.Down == true end
+    return tuning.KeyOn
+end
+function VD.PingSeconds()
+    local ok, value = pcall(GetPingValue)
+    return ok and (tonumber(value) or 0) / 1000 or 0
+end
 
 if type(_G.MatchaVDUnload) == "function" then
     pcall(_G.MatchaVDUnload, "restarted")
@@ -373,7 +546,7 @@ local function BlockU64(block, offset)
     return buffer.readu32(block, offset) + buffer.readu32(block, offset + 4) * 4294967296
 end
 
-local parry = {NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
+local parry = {History = {}, LastParry = 0, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
     ["100014992013740"] = {Name = "Abysswalker lunge", Duration = 1.1, Range = 30},
 }, SeenIds = {}}
 local world ={NextRefresh = 0, NextKillerType = 0, KillerType = "", VeilAim = {Enabled = false, Fov = 30, Speed = 1, XSize = 7, XColor = Color3.fromRGB(255, 60, 60)}}
@@ -1044,36 +1217,103 @@ local function TeamName(player)
     return team and team.Name
 end
 
+-- ActiveAnimations shifts between Roblox builds: verify it on the killer's Animator and re-discover it if needed
+VD.animVerified = false
+function VD.ValidAnimationChain(animator, offset)
+    local head = memory_read("uintptr_t", animator + offset)
+    local count = memory_read("uintptr_t", animator + offset + 8)
+    if not Valid(head) or type(count) ~= "number" or count < 1 or count > 64 then return false end
+    local node = memory_read("uintptr_t", head)
+    if not Valid(node) or node == head then return false end
+    local track = memory_read("uintptr_t", node + 0x10)
+    if not Valid(track) then return false end
+    local animation = memory_read("uintptr_t", track + trackAnimationOffset)
+    if not Valid(animation) then return false end
+    return string.find(ReadStdString(animation + animationIdOffset) or "", "rbxassetid", 1, true) ~= nil
+end
+
+function VD.VerifyAnimationOffset(animator)
+    if VD.animVerified or not trackAnimationOffset or not animationIdOffset then return end
+    if activeAnimationsOffset and VD.ValidAnimationChain(animator, activeAnimationsOffset) then
+        VD.animVerified = true
+        return
+    end
+    for offset = 0, 0x1000, 8 do
+        if VD.ValidAnimationChain(animator, offset) then
+            print(string.format("[MatchaVD] Animator.ActiveAnimations auto-detected: 0x%X (was %s)", offset, activeAnimationsOffset and string.format("0x%X", activeAnimationsOffset) or "nil"))
+            activeAnimationsOffset, VD.animVerified = offset, true
+            if _G.__vdSaveOffset then _G.__vdSaveOffset("ActiveAnimations", offset) end
+            return
+        end
+    end
+end
+
 local function RefreshParry()
     local player = Players.LocalPlayer
     parry.Team = TeamName(player)
     local character = player.Character
     parry.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
+    parry.HasDagger = parry.LocalRoot ~= nil and (character:FindFirstChild("Parrying Dagger") ~= nil or ReadAttribute(player, "EquippedItem") == "Parrying Dagger")
     local killer
+    local survivors = {}
     for _, other in Players:GetPlayers() do
-        Yield()
-        if other ~= player and TeamName(other) == "Killer" then
+        local isKiller = other ~= player and (TeamName(other) == "Killer" or (other.Character and other.Character:GetAttribute("MorphedKiller") ~= nil))
+        if isKiller then
             local killerCharacter = other.Character
             local humanoid = killerCharacter and killerCharacter:FindFirstChild("Humanoid")
             local animator = humanoid and humanoid:FindFirstChild("Animator")
             local root = killerCharacter and killerCharacter:FindFirstChild("HumanoidRootPart")
-            if animator and root then killer = {Animator = animator.Address, Root = root} end
-            break
+            if animator and root then
+                killer = {
+                    Animator = animator.Address,
+                    Root = root,
+                    Type = tostring(ReadAttribute(killerCharacter, "MorphedKiller") or "Killer"),
+                }
+            end
+        elseif TeamName(other) == "Survivors" then
+            local ch = other.Character
+            local hum = ch and ch:FindFirstChild("Humanoid")
+            local rt = ch and ch:FindFirstChild("HumanoidRootPart")
+            if hum and rt then survivors[#survivors + 1] = {Id = other.UserId, Hum = hum, Root = rt} end
         end
     end
+    parry.Survivors = survivors
+    if killer and not VD.animVerified then VD.VerifyAnimationOffset(killer.Animator) end
     local old = parry.Killer
     if killer and old and killer.Animator == old.Animator then
         killer.Tracks = old.Tracks
+    else
+        parry.Attack = nil
     end
     parry.Killer = killer
 end
 
 local function ReadAnimationId(animation)
     local id = parry.AnimationIds[animation]
-    if id then return id end
+    if id and id ~= "" then return id end
     id = string.match(ReadStdString(animation + animationIdOffset), "%d+") or ""
-    parry.AnimationIds[animation] = id
+    if id ~= "" then parry.AnimationIds[animation] = id end
     return id
+end
+
+function VD.StartAttack(config, now)
+    local attack = parry.Attack
+    if attack and now - attack.Started < .2 and attack.Config == config then return end
+    local ping = VD.PingSeconds()
+    local windup = config.Windup or VD.attackDefaults.Windup
+    local linger = config.Linger or VD.attackDefaults.Linger
+    parry.Attack = {
+        Config = config,
+        Started = now,
+        Starts = now + windup - ping - VD.parrySafety,
+        Ends = now + windup + linger - ping - VD.parrySafety - .05,
+    }
+    if VD.bSkillLog then
+        local kp, lp = parry.KillerPosition, parry.LocalPosition
+        if not kp or not lp or (kp - lp).Magnitude <= 25 then
+            print(string.format("[MatchaVD][parry] attack detected: %s (autoParry=%s, ping %.0f ms)", tostring(config.Name), tostring(VD.bAutoParry), ping * 1000))
+        end
+    end
 end
 
 local function ScanKillerTracks(now)
@@ -1087,13 +1327,30 @@ local function ScanKillerTracks(now)
         if not Valid(node) or node == head then break end
         local track = memory_read("uintptr_t", node + 0x10)
         if Valid(track) then
-            current[track] = true
-            if previous and not previous[track] then
+            local timePos = memory_read("float", track + trackTimePosOffset)
+            local prevTime = previous and previous[track]
+            current[track] = timePos or 0
+            local restarted = type(prevTime) == "number" and type(timePos) == "number" and timePos == timePos and timePos < prevTime - 0.05
+            if not previous or not prevTime or restarted then
                 local animation = memory_read("uintptr_t", track + trackAnimationOffset)
                 local id = Valid(animation) and ReadAnimationId(animation)
-                if bAutoCrouch and id and not parry.CrouchAnimations[id] and not parry.SeenIds[id] then
+                local attackConfig = (VD.bAutoParry or VD.bShowParryRange) and id and VD.attackAnimations[id]
+                if not attackConfig and Valid(animation) and (VD.bAutoParry or VD.bShowParryRange) then
+                    local aName = string.lower(ReadStdString(memory_read("uintptr_t", animation + nameOffset)) or "")
+                    if aName ~= "" and aName ~= "animation" and (string.find(aName, "attack") or string.find(aName, "slash") or string.find(aName, "swing") or string.find(aName, "strike") or string.find(aName, "lunge")) then
+                        attackConfig = {Name = aName}
+                    end
+                end
+                if attackConfig then
+                    VD.StartAttack(attackConfig, now)
+                elseif id and id ~= "" and not VD.ignoreAnimations[id] and not parry.CrouchAnimations[id] then
+                    parry.RecentAnims = parry.RecentAnims or {}
+                    parry.RecentAnims[#parry.RecentAnims + 1] = {Id = id, Time = now}
+                    if #parry.RecentAnims > 8 then table.remove(parry.RecentAnims, 1) end
+                end
+                if (bAutoCrouch or (VD.bSkillLog and (VD.bAutoParry or VD.bShowParryRange))) and id and id ~= "" and not parry.CrouchAnimations[id] and not VD.attackAnimations[id] and not parry.SeenIds[id] then
                     parry.SeenIds[id] = true
-                    print("[MatchaVD] killer animation " .. tostring(id) .. " (if this is the Abysswalker lunge, put it into CrouchAnimations)")
+                    print("[MatchaVD] killer animation " .. tostring(id))
                 end
                 local crouch = id and parry.CrouchAnimations[id]
                 if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration} end
@@ -1104,23 +1361,123 @@ local function ScanKillerTracks(now)
     killer.Tracks = current
 end
 
+function VD.PastLocalPosition(now)
+    local history = parry.History
+    local chosen = history[1]
+    for i = #history, 1, -1 do
+        if now - history[i].Time >= VD.parryTuning.PastTime then
+            chosen = history[i]
+            break
+        end
+    end
+    return chosen and chosen.Position
+end
+
+function VD.PressParry()
+    local delay = math.random(0, math.max(0, math.floor(VD.parryTuning.HumanizeMs))) / 1000
+    if delay > 0 then wait(delay) end
+    pcall(setrobloxinput, true)
+    if mouse2click then
+        mouse2click()
+    else
+        mouse2press()
+        wait(.04)
+        mouse2release()
+    end
+end
+
+function VD.CheckAttack(now)
+    local attack = parry.Attack
+    if not attack or now < attack.Starts or now - parry.LastParry < VD.parryCooldown then return end
+    local function Skip(reason)
+        if VD.bSkillLog and now - (attack.LoggedAt or 0) > .25 and attack.LastReason ~= reason then
+            attack.LoggedAt, attack.LastReason = now, reason
+            print("[MatchaVD][parry] not firing: " .. reason)
+        end
+    end
+    local killerPosition = parry.KillerPosition
+    local velocity = parry.KillerVelocity
+    if killerPosition and velocity and VD.parryTuning.Prediction > 0 then killerPosition += velocity * VD.parryTuning.Prediction end
+    local localPosition = VD.PastLocalPosition(now) or parry.LocalPosition
+    if not killerPosition or not localPosition then return Skip("no positions") end
+    local offset = localPosition - killerPosition
+    local config = attack.Config
+    local radius = if config.Length then config.Length + VD.localRadius else VD.parryTuning.Range
+    local height = config.Height or VD.attackDefaults.Height
+    if math.abs(offset.Y) > height / 2 + VD.localHalfHeight then return Skip(string.format("height diff %.1f", offset.Y)) end
+    local flat = Vector3.new(offset.X, 0, offset.Z)
+    if flat.Magnitude > radius then
+        if flat.Magnitude <= 25 then Skip(string.format("out of range %.1f > %.1f", flat.Magnitude, radius)) end
+        return
+    end
+    if VD.parryTuning.ViewAngle < 360 and flat.Magnitude > 0.5 then
+        local ok, look = pcall(function() return parry.Killer.Root.CFrame.LookVector end)
+        if ok and look then
+            local facing = Vector3.new(look.X, 0, look.Z)
+            if facing.Magnitude > 0.01 and facing.Unit:Dot(flat.Unit) < math.cos(math.rad(VD.parryTuning.ViewAngle / 2)) then return Skip("killer not facing you") end
+        end
+    end
+    if VD.bSkillLog then print(string.format("[MatchaVD][parry] PARRY! %s dist %.1f", tostring(config.Name), flat.Magnitude)) end
+    parry.Attack, parry.LastParry = nil, now
+    task.spawn(VD.PressParry)
+end
+
 local function UpdateParry(now)
     if now >= parry.NextRefresh then
-        parry.NextRefresh = NextSlot(now, .12)
+        parry.NextRefresh = now + .25
         RefreshParry()
+        VD.parryTuning.PastTime = math.clamp(VD.PingSeconds(), 0, .6)
     end
     if not parry.Killer or parry.Team ~= "Survivors" then
-        parry.Crouch, parry.KillerPosition = nil, nil
+        parry.Attack, parry.Crouch, parry.KillerPosition = nil, nil, nil
         return false
     end
-    parry.KillerPosition = parry.Killer.Root.Position
-    if not parry.KillerPosition then
-        parry.Killer, parry.Crouch, parry.NextRefresh = nil, nil, 0
+    local kPos = parry.Killer.Root.Position
+    if not kPos then
         return false
     end
+    parry.KillerPosition = kPos
+    local elapsed = now - (parry.LastKillerTime or 0)
+    if parry.LastKillerPosition and elapsed > 0 and elapsed < .5 then
+        local delta = (parry.KillerPosition - parry.LastKillerPosition) / elapsed
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        parry.KillerVelocity = if parry.KillerVelocity then parry.KillerVelocity:Lerp(flat, .3) else flat
+    else
+        parry.KillerVelocity = nil
+    end
+    parry.LastKillerPosition, parry.LastKillerTime = parry.KillerPosition, now
     parry.LocalPosition = parry.LocalRoot and parry.LocalRoot.Position
-    if bAutoCrouch then ScanKillerTracks(now) else parry.Killer.Tracks = nil end
+    local history = parry.History
+    if parry.LocalPosition then
+        local last = history[#history]
+        if last and now - last.Time > .5 then table.clear(history) end
+        history[#history + 1] = {Time = now, Position = parry.LocalPosition}
+        while #history > 2 and now - history[2].Time >= VD.parryTuning.PastTime do
+            table.remove(history, 1)
+        end
+    end
+    if VD.bAutoParry or bAutoCrouch or VD.bShowParryRange then ScanKillerTracks(now) else parry.Killer.Tracks = nil end
+    -- Auto-learn: if a survivor within 16 studs of the killer takes damage, any recent killer animation is an attack
+    if (VD.bAutoParry or VD.bShowParryRange) and parry.Survivors then
+        parry.Healths = parry.Healths or {}
+        local kType = parry.Killer and parry.Killer.Type
+        for _, surv in parry.Survivors do
+            local hp = surv.Hum.Health
+            local prev = parry.Healths[surv.Id]
+            parry.Healths[surv.Id] = hp
+            if prev and hp and hp < prev - 1 and parry.RecentAnims then
+                local sp = surv.Root.Position
+                if sp and (sp - kPos).Magnitude <= 16 then
+                    for _, rec in parry.RecentAnims do
+                        if now - rec.Time <= 0.9 then VD.LearnAttack(rec.Id, kType) end
+                    end
+                end
+            end
+        end
+    end
+    if parry.Attack and now > parry.Attack.Ends then parry.Attack = nil end
     if parry.Crouch and now > parry.Crouch.Ends then parry.Crouch = nil end
+    if VD.bAutoParry and parry.HasDagger and VD.parryTuning.Active() then VD.CheckAttack(now) end
     return true
 end
 
@@ -2390,6 +2747,51 @@ do
     end
 end
 
+VD.circleCos, VD.circleSin = {}, {}
+for i = 0, 35 do
+    local angle = i / 36 * math.pi * 2
+    VD.circleCos[i], VD.circleSin[i] = math.cos(angle), math.sin(angle)
+end
+
+function VD.DrawGroundCircle(cx, cy, cz, radius, color)
+    local firstX, firstY = Project(cx + radius, cy, cz)
+    local previousX, previousY = firstX, firstY
+    for i = 1, 36 do
+        local x, y
+        if i == 36 then
+            x, y = firstX, firstY
+        else
+            x, y = Project(cx + VD.circleCos[i] * radius, cy, cz + VD.circleSin[i] * radius)
+        end
+        if x and previousX then DrawLine(previousX, previousY, x, y, color) end
+        previousX, previousY = x, y
+    end
+end
+
+function VD.RenderParry()
+    local root = parry.LocalRoot
+    local mine = root and root.Position
+    if not mine or parry.Team ~= "Survivors" then return end
+    local attack = parry.Attack
+    local config = attack and attack.Config
+    local radius = if config and config.Length then config.Length + VD.localRadius else VD.parryTuning.Range
+    -- killer inside the circle (with prediction) or an attack animation running => red
+    local danger = attack ~= nil
+    local killerPosition = parry.KillerPosition
+    if killerPosition then
+        local velocity = parry.KillerVelocity
+        if velocity and VD.parryTuning.Prediction > 0 then killerPosition += velocity * VD.parryTuning.Prediction end
+        local dx, dz = killerPosition.X - mine.X, killerPosition.Z - mine.Z
+        if dx * dx + dz * dz <= radius * radius then danger = true end
+    end
+    local color = if danger then VD.parryAttackColor else VD.parryRangeColor
+    -- circle on the ground under YOU: the killer has to be inside it for the parry to fire
+    VD.DrawGroundCircle(mine.X, mine.Y - 3, mine.Z, radius, color)
+    if attack then
+        local x, y = Project(mine.X, mine.Y + 4, mine.Z)
+        if x then DrawText(x, y, "PARRY: " .. tostring(attack.Config.Name), VD.parryAttackColor) end
+    end
+end
 local function Render()
     local started = os.clock()
     world.Blind.Step(tick())
@@ -2412,6 +2814,20 @@ local function Render()
             end
         end
         RenderMapEntities()
+        if VD.bAutoParry or VD.bShowParryRange then VD.parryTuning.Poll() end
+        if VD.bShowParryRange then
+            local now = tick()
+            local active = VD.parryTuning.Active()
+            if VD.bSkillLog and now >= (parry.NextDiag or 0) then
+                parry.NextDiag = now + 3
+                print(string.format("[MatchaVD][parry circle] dagger=%s active=%s team=%s killer=%s killerPos=%s attack=%s bind=%s down=%s autoParry=%s",
+                    tostring(parry.HasDagger), tostring(active), tostring(parry.Team), tostring(parry.Killer ~= nil), tostring(parry.KillerPosition ~= nil), tostring(parry.Attack ~= nil), tostring(VD.parryTuning.Key()), tostring(VD.parryTuning.Down), tostring(VD.bAutoParry)))
+            end
+            if parry.HasDagger and active then VD.RenderParry() end
+            if parry.HasDagger and VD.parryTuning.Key() ~= nil then
+                DrawText(120, 320, "Auto parry: " .. (active and "ON" or "OFF"), active and VD.parryRangeColor or VD.parryAttackColor)
+            end
+        end
         if bDaggerTrajectory or world.VeilAim.Enabled then RenderDaggerTrajectory() end
     end
     RenderGifts(bGiftESP and frame.Ready and not vault.Scanning)
@@ -2540,13 +2956,13 @@ AddJob("Skill check", true, function()
     local version = tostring(getrbxversion())
     local saved = _G.MatchaVDSkillLayout
     local layout = saved and saved.Version == version and saved or nil
-    if not layout and (version == "version-4ea8e85481e34f46" or version == "version-52ce6b53b208434f") then layout = {Visible = 0x345, Rotation = 0x32C} end
+    -- (hardcoded layouts removed: they were wrong for newer builds; detection below finds the right one)
     local visibleOffsetUsed = layout and layout.Visible
     local guiRotationOffset = layout and layout.Rotation
     local candidates = {}
     do
         local added = {}
-        for _, visible in {visibleOffset, tonumber(O.GuiObject and O.GuiObject.Visible) or visibleOffset, 0x575, 0x595} do
+        for _, visible in {tonumber(O.GuiObject and O.GuiObject.Visible) or visibleOffset, visibleOffset, 0x575, 0x595} do
             if not added[visible] then
                 added[visible] = true
                 candidates[#candidates + 1] = {Visible = visible, Rotation = visible - 0x19, Rises = 0}
@@ -2555,8 +2971,9 @@ AddJob("Skill check", true, function()
         end
     end
     local check, line, goal, trapPerfect, trapGoal
+    local movedDt, skillPressed
     local nextFind = 0
-    local pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, 0, 0, 0, 0, nil
+    local pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, nil, 0, 0, 0, nil
 
     local function Angle(value)
         return value % 360
@@ -2571,7 +2988,7 @@ AddJob("Skill check", true, function()
                 local rise = candidate.Last and needle and Angle(needle - candidate.Last)
                 if rise == 0 then
                     -- same Roblox frame read twice (e.g. <60 FPS): keep current Rises count
-                elseif rise and ((rise >= .2 and rise <= 40) or (rise >= 320 and rise <= 359.8)) then
+                elseif rise and ((rise >= .2 and rise <= 100) or (rise >= 260 and rise <= 359.8)) then
                     candidate.Rises += 1
                 else
                     candidate.Rises = 0
@@ -2580,7 +2997,7 @@ AddJob("Skill check", true, function()
                 if candidate.Rises >= 3 then
                     visibleOffsetUsed, guiRotationOffset = candidate.Visible, candidate.Rotation
                     _G.MatchaVDSkillLayout = {Version = version, Visible = visibleOffsetUsed, Rotation = guiRotationOffset}
-                    lastNeedle = needle or 0
+                    lastNeedle = needle
                     print(string.format("[MatchaVD] skill check offsets: visible 0x%X, rotation 0x%X", visibleOffsetUsed, guiRotationOffset))
                     return true
                 end
@@ -2604,76 +3021,195 @@ AddJob("Skill check", true, function()
         if (oldCheck and (not check or check.Address ~= oldCheck.Address))
             or (oldLine and (not line or line.Address ~= oldLine.Address))
             or (oldGoal and (not goal or goal.Address ~= oldGoal.Address)) then
-            pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, 0, 0, 0, 0, nil
+            pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, nil, 0, 0, 0, nil
         end
     end
 
     local function ZoneStart()
+        local function Shown(object)
+            if visibleOffsetUsed then return memory_read("byte", object.Address + visibleOffsetUsed) == 1 end
+            return math.abs(memory_read("float", object.Address + guiRotationOffset) or 0) >= 1
+        end
         local goalRotation = memory_read("float", goal.Address + guiRotationOffset)
-        if memory_read("byte", goal.Address + visibleOffsetUsed) == 1 or math.abs(goalRotation) >= 1 then return goalRotation end
-        if trapPerfect and memory_read("byte", trapPerfect.Address + visibleOffsetUsed) == 1 then
+        if Shown(goal) or math.abs(goalRotation) >= 1 then return goalRotation end
+        if trapPerfect and Shown(trapPerfect) then
             return memory_read("float", trapPerfect.Address + guiRotationOffset)
         end
-        if trapGoal and memory_read("byte", trapGoal.Address + visibleOffsetUsed) == 1 then
+        if trapGoal and Shown(trapGoal) then
             return memory_read("float", trapGoal.Address + guiRotationOffset)
         end
         return nil
     end
 
-    while Running() do
+    -- Fallback for clients whose offsets differ: find the Rotation float by watching Line/Goal memory
+    local scan, nextScan, scanStartedFor = nil, 0, nil
+    local function ScanRotation()
+        if scanStartedFor ~= line.Address then
+            scan, scanStartedFor = {}, line.Address
+            for offset = 0, 0x800, 4 do
+                local l, g = memory_read("float", line.Address + offset), memory_read("float", goal.Address + offset)
+                if l and g and l == l and g == g and math.abs(l) <= 380 and math.abs(g) <= 380 then
+                    scan[offset] = {Line = l, Goal = g, Hits = 0, Bad = 0, Min = l, Max = l}
+                end
+            end
+            return false
+        end
+        for offset, data in scan do
+            local l, g = memory_read("float", line.Address + offset), memory_read("float", goal.Address + offset)
+            if not (l and g and l == l and g == g and math.abs(l) <= 380 and math.abs(g) <= 380) then
+                scan[offset] = nil
+            else
+                local delta = Angle(l - data.Line + 180) - 180
+                if math.abs(delta) > .001 and math.abs(delta) <= 100 then
+                    if math.abs(g - data.Goal) < .05 then
+                        data.Hits += 1
+                        data.Min, data.Max = math.min(data.Min, l), math.max(data.Max, l)
+                    else
+                        data.Bad += 1
+                        if data.Bad >= 3 and data.Bad > data.Hits then scan[offset] = nil end
+                    end
+                end
+                data.Line, data.Goal = l, g
+                if scan[offset] and data.Hits >= 8 and data.Max - data.Min > 1.05 then
+                    visibleOffsetUsed, guiRotationOffset = nil, offset
+                    _G.MatchaVDSkillLayout = {Version = version, Rotation = offset}
+                    lastNeedle = nil
+                    scan, scanStartedFor = nil, nil
+                    print(string.format("[MatchaVD] skill check rotation found by memory scan: 0x%X (no visible flag)", offset))
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local speedSamples, lastDir, pressToken, lastStepAt, stepInterval, pendingDelay = {}, 0, 0, 0, 0.05, nil
+    local function PressSpace(needle, zone, diff, speed, finalDelay)
+        VD.SkillLog("PRESS needle=%.1f goal=%.1f diff=%.1f speed=%.0f deg/s delay=%.3fs", needle, zone, diff, speed, finalDelay)
+        skillPressed = {Time = tick(), Diff = diff, Goal = zone}
+        pressToken += 1
+        local token = pressToken
+        task.spawn(function()
+            if finalDelay > 0 then task.wait(finalDelay) end
+            if not Running() or not bAutoSkillCheck then return end
+            pcall(setrobloxinput, true)
+            keyrelease(0x20)
+            keypress(0x20)
+            task.wait(0.012)
+            if pressToken == token then keyrelease(0x20) end
+        end)
+    end
+
+    local function StepSkillCheck()
+        if not Running() then return end
+        local now = tick()
+        if now - lastStepAt < stepInterval then return end
+        local dt = now - lastStepAt
+        lastStepAt = now
         if not bAutoSkillCheck or not isrbxactive() then
             check, line, goal, trapPerfect, trapGoal, nextFind = nil, nil, nil, nil, nil, 0
-            Sleep(.5)
-        else
-            local now = tick()
-            if now >= nextFind then
-                nextFind = now + (lastNeedle == 0 and .1 or .2)
-                Find()
+            pressed, lastNeedle, lastGoal, step, lastDir = false, nil, 0, 0, 0
+            stepInterval = 0.25
+            table.clear(speedSamples)
+            return
+        end
+        stepInterval = (lastNeedle ~= nil) and 0.008 or 0.05
+        if now >= nextFind then
+            nextFind = now + (lastNeedle == nil and .1 or .2)
+            Find()
+        end
+        if check and line and goal and not guiRotationOffset then
+            if DetectLayout() then
+                stats.Skill += 1
+                return
             end
-            if check and line and goal and not guiRotationOffset then
-                if DetectLayout() then
-                    stats.Skill += 1
-                    Sleep(1 / 60)
-                    continue
+            if now >= nextScan then
+                nextScan = now + .05
+                ScanRotation()
+            end
+        elseif check and line and goal then
+            local needle = memory_read("float", line.Address + guiRotationOffset)
+            if needle ~= seenNeedle then
+                movedDt = now - movedAt
+                seenNeedle, movedAt = needle, now
+            end
+            local visibleNow
+            if visibleOffsetUsed then
+                visibleNow = memory_read("byte", check.Address + visibleOffsetUsed) == 1
+            else
+                -- no visible flag known: the check counts as shown while the needle is moving
+                visibleNow = needle ~= 0 and now - movedAt <= .35
+            end
+            if visibleNow then stepInterval = 0.008 end
+            if visibleOffsetUsed and visibleNow and needle ~= 0 and now - movedAt > 2.5 then
+                -- visible with non-zero needle frozen for >2.5s: saved layout is stale, re-detect
+                _G.MatchaVDSkillLayout = nil
+                visibleOffsetUsed, guiRotationOffset = nil, nil
+                for _, candidate in candidates do candidate.Rises, candidate.Last = 0, nil end
+                pressed, lastNeedle, step, lastDir, movedAt, seenNeedle, pendingDelay = false, nil, 0, 0, now, nil, nil
+                table.clear(speedSamples)
+            elseif visibleNow and now - movedAt <= 1.5 then
+                local zone = ZoneStart()
+                -- signed delta: King's Scourge checks may spin the needle backwards
+                local delta = lastNeedle ~= nil and (Angle(needle - lastNeedle + 180) - 180) or 0
+                if lastNeedle == nil or math.abs(delta) > 100 or (zone and math.abs(Angle(zone - lastGoal + 180) - 180) > 1) then
+                    pressed, step, lastDir, pendingDelay = false, 0, 0, nil
+                    table.clear(speedSamples)
+                elseif delta ~= 0 then
+                    step = delta
+                    lastDir = if delta > 0 then 1 else -1
+                    local frameDt = (dt and dt > 0 and dt < .25) and dt or (movedDt and movedDt > 0 and movedDt < .25 and movedDt) or (1 / 60)
+                    speedSamples[#speedSamples + 1] = delta / frameDt
+                    if #speedSamples > 5 then table.remove(speedSamples, 1) end
                 end
-            elseif check and line and goal then
-                local needle = memory_read("float", line.Address + guiRotationOffset)
-                if needle ~= seenNeedle then seenNeedle, movedAt = needle, now end
-                if memory_read("byte", check.Address + visibleOffsetUsed) == 1 and now - movedAt <= 1.5 then
-                    local zone = ZoneStart()
-                    -- signed delta: King's Scourge checks may spin the needle backwards
-                    local delta = Angle(needle - lastNeedle + 180) - 180
-                    if lastNeedle == 0 or math.abs(delta) > 40 or (zone and math.abs(Angle(zone - lastGoal + 180) - 180) > 1) then
-                        pressed, step = false, 0
-                    elseif delta ~= 0 then
-                        step = delta
+                lastNeedle, lastGoal = needle, zone or lastGoal
+                local avgSpeed = 0
+                if #speedSamples >= 2 then
+                    local sum = 0
+                    for i = 1, #speedSamples do sum += speedSamples[i] end
+                    avgSpeed = sum / #speedSamples
+                end
+                local diff = zone and Angle(needle - zone)
+                if zone and not pressed then
+                    if pendingDelay == nil then
+                        pendingDelay = VD.bSkillRandomDelay and (math.random(15, 50) / 1000) or 0
                     end
-                    lastNeedle, lastGoal = needle, zone or lastGoal
-                    local diff = zone and Angle(needle - zone)
-                    local hit = false
-                    if zone and not pressed then
-                        if step > 0 then
-                            hit = diff + step / 2 >= skillCheckAngle and diff <= 114
-                        elseif step < 0 then
-                            hit = diff + step / 2 <= 110 and diff >= 100
+                    local effectiveSpeed = (avgSpeed ~= 0) and math.abs(avgSpeed) or 280
+                    local delayLead = math.clamp(effectiveSpeed * pendingDelay, 0, 22)
+                    if lastDir > 0 then
+                        -- Press with delay compensation so random 15-50ms delay still lands in Great (102–116°)
+                        local lookahead = math.clamp(step * 0.75, 0, 14)
+                        if (diff + lookahead + delayLead >= 106 and diff <= 116) or (diff >= 102 and diff <= 159) then
+                            pressed = true
+                            PressSpace(needle, zone, diff, avgSpeed, pendingDelay)
+                        end
+                    elseif lastDir < 0 then
+                        -- Reverse check (King's Scourge): trigger early enough to compensate pendingDelay before <102° miss
+                        local lookahead = math.clamp(step * 0.5, -8, 0)
+                        if (diff + lookahead - delayLead <= 109 and diff >= 102) or (diff >= 100 and diff <= 111) then
+                            pressed = true
+                            PressSpace(needle, zone, diff, avgSpeed, pendingDelay)
                         end
                     end
-                    if hit then
-                        pressed = true
-                        keypress(0x20)
-                        task.spawn(function()
-                            wait(.03)
-                            keyrelease(0x20)
-                        end)
-                    end
-                else
-                    pressed, lastNeedle, step = false, 0, 0
                 end
+            else
+                if skillPressed then
+                    VD.SkillLog("check ended, last needle=%.1f (pressed at diff %.1f, goal %.1f)", needle or 0, skillPressed.Diff, skillPressed.Goal)
+                    skillPressed = nil
+                elseif lastNeedle ~= nil and visibleNow == false then
+                    VD.SkillLog("MISSED: check ended without press, last needle=%.1f goal=%.1f", lastNeedle, lastGoal)
+                end
+                pressed, lastNeedle, step, lastDir = false, nil, 0, 0
+                table.clear(speedSamples)
+                if not visibleNow and visibleOffsetUsed then DetectLayout() end
             end
-            stats.Skill += 1
-            Sleep(1 / 60)
         end
+        stats.Skill += 1
     end
+
+    local conn = RunService.Heartbeat:Connect(StepSkillCheck)
+    while Running() do Sleep(.25) end
+    if conn then conn:Disconnect() end
 end)
 
 AddJob("Crouch", true, function()
@@ -2681,16 +3217,23 @@ AddJob("Crouch", true, function()
         print("[MatchaVD] missing animation offsets, auto crouch off")
         return
     end
-    while Running() do
-        if not bAutoCrouch or not isrbxactive() then
-            parry.Crouch, parry.KillerPosition, parry.Killer, parry.LocalRoot, parry.NextRefresh = nil, nil, nil, nil, 0
-            Sleep(.5)
-        elseif UpdateParry(tick()) then
-            Sleep(1 / 60)
-        else
-            Sleep(.25)
+    local lastParryAt = 0
+    local conn = RunService.Heartbeat:Connect(function()
+        if not Running() then return end
+        local now = tick()
+        if not (VD.bAutoParry or bAutoCrouch or VD.bShowParryRange) or not isrbxactive() then
+            if parry.Killer or parry.Attack or parry.Crouch or #parry.History > 0 then
+                parry.Attack, parry.Crouch, parry.KillerPosition, parry.Killer, parry.LocalRoot, parry.NextRefresh = nil, nil, nil, nil, nil, 0
+                table.clear(parry.History)
+            end
+            return
         end
-    end
+        if now - lastParryAt < 1 / 60 then return end
+        lastParryAt = now
+        UpdateParry(now)
+    end)
+    while Running() do Sleep(.25) end
+    if conn then conn:Disconnect() end
 end)
 
 AddJob("Dagger aim", true, function()
@@ -3063,6 +3606,7 @@ if UILib then
     local mainTab = window:tab("Main")
     local main = mainTab:section("Main")
     main:toggle({Name = "Auto skill check", Flag = "vd_skill", Default = bAutoSkillCheck, Callback = Bool(function(v) bAutoSkillCheck = v end)})
+    main:toggle({Name = "Skill check random delay (15-50ms)", Flag = "vd_skill_rand", Default = VD.bSkillRandomDelay, Callback = Bool(function(v) VD.bSkillRandomDelay = v end)})
     main:toggle({Name = "Auto crouch (against Abysswalker)", Flag = "vd_crouch2", Default = bAutoCrouch, Callback = Bool(function(v) bAutoCrouch = v end)})
     main:toggle({Name = "Hide flashlight blind", Flag = "vd_blind", Default = world.Blind.Enabled, Callback = Bool(function(v) world.Blind.Enabled = v end)})
 
