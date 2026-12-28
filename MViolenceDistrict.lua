@@ -22,6 +22,8 @@ local VD = {}
 VD.bAutoParry = false
 VD.bSkillLog = false
 VD.bSkillRandomDelay = true
+VD.bSkillFixedDelay = 0
+VD.SkillHistory = {}
 function VD.SkillLog(...)
     if VD.bSkillLog then print("[MatchaVD][skill] " .. string.format(...)) end
 end
@@ -29,6 +31,7 @@ VD.bShowParryRange = false
 VD.parryRangeColor = Color3.fromRGB(0, 255, 170)
 VD.parryAttackColor = Color3.fromRGB(255, 70, 70)
 local bInfoHud = false
+local bGenRepairEta = true
 local bKickedColor = true
 local bHighlightFill = true
 local bHighlightOutline = true
@@ -175,7 +178,7 @@ local function FetchOffsets()
         Instance = {ChildrenStart = 112, ChildrenEnd = 8},
         BasePart = {Primitive = 376},
         Primitive = {Position = 212},
-        GuiObject = {Visible = 1837, Rotation = 208},
+        GuiObject = {Visible = 837, Rotation = 208},
     }
 end
 local O = FetchOffsets()
@@ -755,6 +758,26 @@ local function IsNear(pose)
     return dx * dx + dy * dy + dz * dz < palletNearDistance * palletNearDistance
 end
 
+local function CountNearbySurvivors(pose)
+    if not pose then return 1 end
+    local count = 0
+    for _, plr in Players:GetPlayers() do
+        local tm = plr.Team
+        if tm and tm.Name == "Survivors" then
+            local ch = plr.Character
+            local rt = ch and ch:FindFirstChild("HumanoidRootPart")
+            local p = rt and rt.Position
+            if p then
+                local dx, dy, dz = p.X - pose.CX, p.Y - pose.CY, p.Z - pose.CZ
+                if dx * dx + dy * dy + dz * dz <= 81 then
+                    count += 1
+                end
+            end
+        end
+    end
+    return math.clamp(count, 1, 3)
+end
+
 local function UpdateGenerators(now)
     for _, entry in trackers.Generators.Entries do
         if not entry.Completed and now >= entry.NextPoll then
@@ -765,22 +788,53 @@ local function UpdateGenerators(now)
                 if progress < 100 and (regressing == true or regressing == "true") then
                     entry.FallingUntil = now + progressStateTime
                 end
+                local dt = entry.LastPollAt and (now - entry.LastPollAt) or 0
+                entry.LastPollAt = now
                 local last = entry.Progress
                 if last and progress > last + .01 then
                     entry.RisingUntil = now + progressStateTime
+                    local samples = entry.Samples or {}
+                    local delta = progress - last
+                    if dt > .1 and delta > 2.2 then
+                        -- Great skill check burst: shift prior samples up so burst doesn't inflate rate
+                        for _, s in samples do s.Progress += delta end
+                    end
+                    samples[#samples + 1] = {Time = now, Progress = progress}
+                    while #samples > 14 or (#samples > 2 and now - samples[1].Time > 7.5) do
+                        table.remove(samples, 1)
+                    end
+                    entry.Samples = samples
+                    if #samples >= 2 then
+                        local span = samples[#samples].Time - samples[1].Time
+                        local gained = samples[#samples].Progress - samples[1].Progress
+                        if span >= 1 and gained > .2 then
+                            entry.RepairRate = gained / span
+                        end
+                    end
                 elseif last and progress < last - .01 then
                     entry.FallingUntil = now + progressStateTime
+                    entry.RepairRate, entry.EtaEnd, entry.Samples = nil, nil, nil
                 end
                 entry.Progress = progress
                 entry.Text = string.format("%d%%", math.floor(progress))
                 if progress >= 100 then
-                    entry.Completed, entry.Text, entry.State = true, "100%", "Done"
+                    entry.Completed, entry.Text, entry.State, entry.Repairers, entry.Eta, entry.EtaEnd, entry.Samples = true, "100%", "Done", 0, nil, nil, nil
                 elseif now < entry.FallingUntil then
                     entry.State = "Falling"
+                    entry.Repairers, entry.Eta, entry.EtaEnd = 0, nil, nil
                 elseif now < entry.RisingUntil then
                     entry.State = "Rising"
+                    entry.Repairers = CountNearbySurvivors(entry.Pose)
+                    if entry.RepairRate and entry.RepairRate > .05 then
+                        local targetEnd = now + (100 - progress) / entry.RepairRate
+                        entry.EtaEnd = entry.EtaEnd and (entry.EtaEnd * .75 + targetEnd * .25) or targetEnd
+                        entry.Eta = math.max(1, math.ceil(entry.EtaEnd - now))
+                    else
+                        entry.Eta, entry.EtaEnd = nil, nil
+                    end
                 else
                     entry.State = nil
+                    entry.Repairers, entry.RepairRate, entry.Eta, entry.EtaEnd, entry.Samples = 0, nil, nil, nil, nil
                 end
             end
         end
@@ -1121,13 +1175,10 @@ local function Highlight(pose, color, anyDistance)
         sides[i], rises[i], depths[i] = side, rise, depth
         if depth >= near then
             points += 1
-            local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
-            if visible then
-                screenX[points], screenY[points] = screen.X, screen.Y
-            else
-                local scale = focal / depth
-                screenX[points], screenY[points] = halfWidth + side * scale, halfHeight - rise * scale
-            end
+            -- manual projection: same math as Project/ProjectFast fallback, avoids
+            -- an expensive WorldToScreen call per corner per object per frame
+            local scale = focal / depth
+            screenX[points], screenY[points] = halfWidth + side * scale, halfHeight - rise * scale
         else
             behind = true
         end
@@ -1208,6 +1259,16 @@ local function Project(wx, wy, wz, minDepth)
     if depth < (minDepth or .1) then return nil end
     local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
     if visible then return screen.X, screen.Y end
+    local scale = frame.Focal / depth
+    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
+end
+
+-- same math as Project's fallback path, without the WorldToScreen call.
+-- Use for dense geometry (circles, zombie bones) where per-point W2S is too expensive.
+local function ProjectFast(wx, wy, wz, minDepth)
+    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
+    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
+    if depth < (minDepth or .1) then return nil end
     local scale = frame.Focal / depth
     return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
 end
@@ -1623,9 +1684,9 @@ do
         if dt < .05 then return end
         local delta = position - motion.LastPosition
         if delta.Magnitude > .03 then
-            motion.Velocity = motion.Velocity * .5 + (delta / dt) * .5
+            motion.Velocity = motion.Velocity * .8 + (delta / dt) * .2
         else
-            motion.Velocity = motion.Velocity * .7
+            motion.Velocity = motion.Velocity * .85
         end
         motion.LastPosition, motion.LastTime = position, now
     end
@@ -1635,7 +1696,7 @@ do
         for i = 0, 40 do
             local fraction = i / 40
             local point = origin + (finish - origin) * fraction
-            local x, y = Project(point.X, point.Y, point.Z)
+            local x, y = ProjectFast(point.X, point.Y, point.Z)
             if x and previousX then DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)]) end
             previousX, previousY = x, y
         end
@@ -1766,7 +1827,7 @@ do
             local fraction = i / steps
             local point = arcPoints[i]
             if startOffset then point += startOffset * (1 - fraction) end
-            local x, y = Project(point.X, point.Y, point.Z, if startOffset then .05 else nil)
+            local x, y = ProjectFast(point.X, point.Y, point.Z, if startOffset then .05 else nil)
             if x and previousX then DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)]) end
             previousX, previousY = x, y
         end
@@ -1838,17 +1899,21 @@ do
         end
         local leftHeld = ismouse1pressed()
         if leftHeld == true then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
+        local spearMode = world.KillerType == "Veil" and world.KillerCharacter and ReadAttribute(world.KillerCharacter, "spearmode") == true
         for _, thrower in throwers do
+            if not VD.animVerified then VD.VerifyAnimationOffset(thrower.Animator) end
             UpdateAimState(thrower.State, thrower.Animator, now)
-            thrower.Aiming = thrower.State.Aiming == true and (not thrower.IsLocal or leftHeld == true)
+            thrower.Aiming = if thrower.IsLocal
+                then (thrower.State.Aiming == true and leftHeld == true) or spearMode
+                else thrower.State.Aiming == true
             if thrower.IsLocal then
                 local aim = world.VeilAim
-                aim.MarkPoint = nil
-                local camera = workspace.CurrentCamera
+                aim.Target = nil
+                aim.TargetLocked = false
                 local keyHeld = aim.KeyHeld and aim.KeyHeld()
                 if not keyHeld or not thrower.Aiming then aim.Locked = nil end
-                if aim.Enabled and camera and thrower.Aiming and world.KillerType == "Veil" then
-                    local target
+                local target
+                if aim.Enabled and thrower.Aiming and world.KillerType == "Veil" then
                     if aim.Locked then
                         for _, candidate in targets do
                             if candidate.Root == aim.Locked then target = candidate end
@@ -1857,13 +1922,21 @@ do
                     local locked = target ~= nil
                     target = target or TargetBody()
                     if target then
-                        local cframe = camera.CFrame
-                        local want = aim.Solve(cframe, target, charge.At(now), locked)
-                        if want and keyHeld then
-                            aim.Locked = target.Root
-                            aim.Steer(camera, cframe.Position, cframe.LookVector, want)
-                        end
+                        aim.Target = target
+                        aim.TargetLocked = locked
+                        if keyHeld then aim.Locked = target.Root end
                     end
+                end
+                if VD.bSkillLog and aim.Enabled and now >= (aim.NextDiag or 0) then
+                    aim.NextDiag = now + 3
+                    local playing = {}
+                    for track in thrower.State.Tracks or {} do
+                        local anim = memory_read("uintptr_t", track + trackAnimationOffset)
+                        if Valid(anim) then playing[#playing + 1] = ReadAnimationId(anim) end
+                    end
+                    print(string.format("[MatchaVD][veil aim] killerType=%q spearMode=%s stateAim=%s left=%s aiming=%s targets=%d body=%s mark=%s key=%s anims=%s",
+                        tostring(world.KillerType), tostring(spearMode), tostring(thrower.State.Aiming), tostring(leftHeld), tostring(thrower.Aiming),
+                        #targets, tostring(target ~= nil), tostring(aim.MarkPoint ~= nil), tostring(keyHeld), table.concat(playing, ",")))
                 end
             end
             if thrower.Aiming then
@@ -1889,6 +1962,26 @@ do
         local now = tick()
         if ismouse1pressed() == true then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
         for _, thrower in throwers do
+            if thrower.IsLocal then
+                local aim = world.VeilAim
+                aim.MarkPoint = nil
+                local target = thrower.Aiming and aim.Enabled and aim.Target
+                if target then
+                    local pos = target.Root.Position
+                    local head = target.Head.Position
+                    if pos and head then
+                        target.Position, target.HeadPosition = pos, head
+                    end
+                    local camera = workspace.CurrentCamera
+                    if camera then
+                        local cframe = camera.CFrame
+                        local want = aim.Solve(cframe, target, charge.At(now), aim.TargetLocked)
+                        if want and aim.KeyHeld and aim.KeyHeld() then
+                            aim.Steer(camera, cframe.Position, cframe.LookVector, want)
+                        end
+                    end
+                end
+            end
             local point = thrower.IsLocal and thrower.Aiming and world.VeilAim.Enabled and world.VeilAim.MarkPoint
             if point then
                 local x, y = Project(point.X, point.Y, point.Z)
@@ -2054,20 +2147,47 @@ do
 
     RenderMapEntities = function()
         for _, trap in traps do
-            local position = trap.Position
-            local x, y = Project(position.X, position.Y, position.Z)
-            if x then DrawText(x, y, "Bear Trap", trapColor) end
+            local p = trap.Position
+            local tx, ty = ProjectFast(p.X, p.Y + .55, p.Z)
+            local bx, by = ProjectFast(p.X, p.Y - .55, p.Z)
+            if tx and bx then
+                local cx = (tx + bx) * .5
+                local height = math.max(12, by - ty)
+                local width = math.max(18, height * 1.15)
+                local left = math.floor(cx - width * .5 + .5)
+                local topY = math.floor(ty + .5)
+                local wInt = math.floor(width + .5)
+                local hInt = math.floor(height + .5)
+                local right = left + wInt
+                local bottomY = topY + hInt
+                local arm = math.floor(math.clamp(math.min(wInt, hInt) * .28, 4, 14) + .5)
+                DrawLine(left, topY, right, topY, trapColor)
+                DrawLine(right, topY, right, bottomY, trapColor)
+                DrawLine(right, bottomY, left, bottomY, trapColor)
+                DrawLine(left, bottomY, left, topY, trapColor)
+                DrawLine(left, topY + arm, left, topY, trapColor)
+                DrawLine(left, topY, left + arm, topY, trapColor)
+                DrawLine(right - arm, topY, right, topY, trapColor)
+                DrawLine(right, topY, right, topY + arm, trapColor)
+                DrawLine(left, bottomY - arm, left, bottomY, trapColor)
+                DrawLine(left, bottomY, left + arm, bottomY, trapColor)
+                DrawLine(right - arm, bottomY, right, bottomY, trapColor)
+                DrawLine(right, bottomY, right, bottomY - arm, trapColor)
+                local dx, dy, dz = p.X - frame.PX, p.Y - frame.PY, p.Z - frame.PZ
+                local dist = math.floor(math.sqrt(dx * dx + dy * dy + dz * dz) + .5)
+                DrawText(math.floor(cx + .5), topY - 15, string.format("Trap %dm", dist), trapColor)
+            end
         end
         for _, zombie in zombies do
             for _, bone in zombie.Bones or {} do
                 local a, b = bone[1], bone[2]
-                local ax, ay = Project(a.X, a.Y, a.Z)
-                local bx, by = Project(b.X, b.Y, b.Z)
+                local ax, ay = ProjectFast(a.X, a.Y, a.Z)
+                local bx, by = ProjectFast(b.X, b.Y, b.Z)
                 if ax and bx then DrawLine(ax, ay, bx, by, zombieColor) end
             end
             local head = zombie.Head
             if head then
-                local x, y = Project(head.X, head.Y + 1.5, head.Z)
+                local x, y = ProjectFast(head.X, head.Y + 1.5, head.Z)
                 if x then DrawText(x, y, "Zombie", zombieColor) end
             end
         end
@@ -2137,35 +2257,40 @@ local UpdateInfoHud, RenderInfoHud
 do
     local style = {
         File = "vd_hud.txt",
-        TitleHeight = 18,
-        LineHeight = 16,
-        TextSize = 14,
-        CharWidth = 7,
-        Padding = 6,
-        GripSize = 10,
-        MinWidth = 140,
-        MaxLines = 32,
-        Background = Color3.fromRGB(20, 20, 24),
-        Bar = Color3.fromRGB(45, 45, 55),
-        TextColor = Color3.fromRGB(235, 235, 235),
-        Heading = Color3.fromRGB(160, 170, 190),
-        Idle = Color3.fromRGB(255, 255, 255),
-        Working = Color3.fromRGB(255, 220, 60),
-        Failing = Color3.fromRGB(255, 60, 60),
-        Done = Color3.fromRGB(90, 220, 90),
+        TitleHeight = 28,
+        LineHeight = 18,
+        TextSize = 13,
+        CharWidth = 6.8,
+        Padding = 8,
+        GripSize = 12,
+        MinWidth = 210,
+        MaxLines = 40,
+        Background = Color3.fromRGB(18, 19, 22),
+        Border = Color3.fromRGB(48, 50, 56),
+        Bar = Color3.fromRGB(22, 23, 27),
+        Accent = Color3.fromRGB(82, 209, 100),
+        Divider = Color3.fromRGB(42, 44, 50),
+        BarBg = Color3.fromRGB(46, 48, 54),
+        TextColor = Color3.fromRGB(235, 236, 240),
+        Muted = Color3.fromRGB(135, 138, 148),
+        Heading = Color3.fromRGB(235, 236, 240),
+        Idle = Color3.fromRGB(185, 188, 198),
+        Working = Color3.fromRGB(255, 210, 75),
+        Failing = Color3.fromRGB(255, 85, 85),
+        Done = Color3.fromRGB(82, 209, 100),
     }
     style.KillerAttributes = {
         Veil = {
             {Attribute = "spearmode", Name = "Spear equipped", Kind = "Bool", TrueColor = style.Failing},
             {Attribute = "Spears", Name = "Spears", Kind = "Number"},
-            {Attribute = "special", Name = "Special spear ready", Kind = "Bool", TrueColor = style.Working},
+            {Attribute = "special", Name = "Special spear", Kind = "Bool", TrueColor = style.Working},
         },
         Slasher = {
             {Attribute = "LakeMist", Name = "Invisible", Kind = "Bool", TrueColor = style.Failing},
             {Attribute = "Pursuit", Name = "Pursuiting", Kind = "Bool", TrueColor = style.Failing},
         },
         Butcher = {
-            {Attribute = "Beartraps", Name = "Bear traps available", Kind = "Number"},
+            {Attribute = "Beartraps", Name = "Bear traps", Kind = "Number"},
         },
         Killer = {
             {Attribute = "Frenzy", Name = "Killer frenzy", Kind = "Bool", TrueColor = style.Failing},
@@ -2184,12 +2309,12 @@ do
     }
     style.CommonAttributes = {
         {Attribute = "Immobile", Name = "Stunned", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "IsCarrying", Name = "Carrying survivor", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "IsChasing", Name = "Chasing survivor", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "speedboost", Name = "Speed multiplier", Kind = "Number", Prefix = "x", Decimals = 2, NormalValue = 1, Missing = 1, ChangedColor = style.Working},
+        {Attribute = "IsCarrying", Name = "Carrying", Kind = "Bool", TrueColor = style.Working},
+        {Attribute = "IsChasing", Name = "Chasing", Kind = "Bool", TrueColor = style.Working},
+        {Attribute = "speedboost", Name = "Speed", Kind = "Number", Prefix = "x", Decimals = 2, NormalValue = 1, Missing = 1, ChangedColor = style.Working},
     }
 
-    local hud = {X = 40, Y = 200, Width = 230, Lines = {}, NextGenerators = 0, NextKiller = 0, NextRead = 0, NextPerks = 0, Perks = {}, Values = {}, Shown = {}, ReadIndex = 0, WasDown = false}
+    local hud = {X = 40, Y = 200, Width = 256, Lines = {}, NextGenerators = 0, NextKiller = 0, NextRead = 0, NextPerks = 0, Perks = {}, Values = {}, Shown = {}, ReadIndex = 0, WasDown = false}
     if isfile(style.File) then
         local x, y, w = string.match(readfile(style.File), "(%-?%d+) (%-?%d+) (%d+)")
         if x then hud.X, hud.Y, hud.Width = tonumber(x), tonumber(y), math.max(tonumber(w), style.MinWidth) end
@@ -2204,15 +2329,30 @@ do
         return {Object = object, Visible = false}
     end
 
-    local background = Create("Square", {Filled = true, Color = style.Background, Transparency = .85, ZIndex = 10})
-    local bar = Create("Square", {Filled = true, Color = style.Bar, Transparency = 1, ZIndex = 11})
-    local grip = Create("Square", {Filled = true, Color = style.Bar, Transparency = 1, ZIndex = 11})
-    local title = Create("Text", {Size = style.TextSize, Outline = true, Center = false, Color = style.TextColor, Text = "Info", ZIndex = 12})
-    local rows = {}
+    local background = Create("Square", {Filled = true, Color = style.Background, Transparency = .92, Rounding = 8, ZIndex = 10})
+    local border = Create("Square", {Filled = false, Thickness = 1, Color = style.Border, Transparency = .95, Rounding = 8, ZIndex = 11})
+    local bar = Create("Square", {Filled = true, Color = style.Bar, Transparency = .95, Rounding = 8, ZIndex = 11})
+    local headerLine = Create("Square", {Filled = true, Color = style.Divider, Transparency = .95, ZIndex = 12})
+    local grip1 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
+    local grip2 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
+    local grip3 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
+    local title = Create("Text", {Size = style.TextSize, Outline = true, Center = false, Color = style.TextColor, Text = "Info HUD", ZIndex = 13})
+    local rows, vals, barsBg, barsFill, dividers = {}, {}, {}, {}, {}
     for i = 1, style.MaxLines do
-        rows[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 12})
+        rows[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
+        vals[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
+        barsBg[i] = Create("Square", {Filled = true, Color = style.BarBg, Transparency = .95, Rounding = 3, ZIndex = 12})
+        barsFill[i] = Create("Square", {Filled = true, Color = style.Done, Transparency = 1, Rounding = 3, ZIndex = 13})
+        dividers[i] = Create("Square", {Filled = true, Color = style.Divider, Transparency = .9, ZIndex = 12})
     end
-    local parts = {background, bar, grip, title}
+    local arrowLines = {}
+    for i = 1, 24 do
+        arrowLines[i] = {
+            Left = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
+            Right = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
+        }
+    end
+    local parts = {background, border, bar, headerLine, grip1, grip2, grip3, title}
 
     local function Show(entry, visible)
         if entry.Visible ~= visible then
@@ -2239,15 +2379,29 @@ do
     local function FormatValue(shown, value)
         if shown.Kind == "Bool" then
             local state = value == true or value == "true"
-            return if state then "true" else "false", if state and shown.TrueColor then shown.TrueColor else style.TextColor
+            return if state then "ON" else "OFF", if state and shown.TrueColor then shown.TrueColor else style.Muted
         end
         if value == nil then value = shown.Missing end
-        if value == nil then return "?", style.TextColor end
+        if value == nil then return "?", style.Muted end
         if shown.Kind == "Text" then
             local text = tostring(value)
             local mapped = shown.Values and shown.Values[text]
             if mapped then return mapped.Text, mapped.Color or style.TextColor end
             return text, shown.OtherColor or style.TextColor
+        end
+        if shown.Kind == "Active" then
+            local ts = tonumber(value)
+            local ref = (ts and ts > 1e9) and os.time() or tick()
+            if ts and ts > ref then return "Active", style.Failing end
+            return "Idle", style.Muted
+        end
+        if shown.Kind == "Cooldown" then
+            local ts = tonumber(value)
+            if not ts or ts <= 0 then return "Ready", style.Done end
+            local ref = if ts > 1e9 then os.time() else tick()
+            local rem = ts - ref
+            if rem <= 0 then return "Ready", style.Done end
+            return string.format("%.1fs", rem), style.Working
         end
         local number = tonumber(value)
         if not number then return tostring(value), style.TextColor end
@@ -2265,44 +2419,88 @@ do
     end
 
     local function RefreshLines()
-        local lines = {{Text = "Generators", Color = style.Heading}}
         local addresses = {}
         for address in trackers.Generators.Entries do addresses[#addresses + 1] = address end
         table.sort(addresses)
-        for _, address in addresses do
+        local doneCount = 0
+        local genLines = {}
+        for idx, address in addresses do
             local entry = trackers.Generators.Entries[address]
             local state = entry.State
+            if state == "Done" then doneCount += 1 end
             local color = if state == "Done" then style.Done elseif state == "Falling" then style.Failing elseif state == "Rising" then style.Working else style.Idle
-            lines[#lines + 1] = {Text = "Generator: " .. (if entry.Text ~= "" then entry.Text else "?"), Color = color}
+            local pct = tonumber(string.match(entry.Text or "", "(%d+)"))
+            local frac = pct and math.clamp(pct / 100, 0, 1) or (state == "Done" and 1 or 0)
+            local pctText = if entry.Text ~= "" then entry.Text else "?"
+            local etaText
+            if state == "Rising" and entry.EtaEnd then
+                local s = math.max(1, math.ceil(entry.EtaEnd - tick()))
+                etaText = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
+            end
+            genLines[#genLines + 1] = {
+                Text = "G" .. tostring(idx),
+                Value = if etaText then (etaText .. " " .. pctText) else pctText,
+                Color = style.Muted,
+                ValueColor = color,
+                Progress = frac,
+                BarColor = color,
+                GenRow = true,
+                State = state,
+                Repairers = entry.Repairers or 0,
+            }
         end
-        if #addresses == 0 then lines[#lines + 1] = {Text = "none found", Color = style.TextColor} end
+        local lines = {{Text = "Generators", Value = string.format("%d / %d", doneCount, #addresses), Color = style.Heading, ValueColor = style.Muted, Heading = true}}
+        for _, gl in genLines do lines[#lines + 1] = gl end
+        if #addresses == 0 then lines[#lines + 1] = {Text = "No generators found", Color = style.Muted} end
         lines[#lines + 1] = {Gap = true}
         local giftCount = world.GiftCount or 0
-        lines[#lines + 1] = {Text = "Gifts left: " .. tostring(giftCount), Color = if giftCount > 0 then giftColor else style.Done}
+        lines[#lines + 1] = {
+            Text = "Gifts left",
+            Value = tostring(giftCount),
+            Color = style.TextColor,
+            ValueColor = if giftCount > 0 then giftColor else style.Done,
+        }
+        local vaultText, vaultColor
+        if not vault.Ready then
+            vaultText, vaultColor = "Not scanned", style.Muted
+        elseif vault.Enabled then
+            vaultText, vaultColor = "ON", style.Done
+        else
+            vaultText, vaultColor = "OFF", style.Muted
+        end
+        lines[#lines + 1] = {
+            Text = "Always vault",
+            Value = vaultText,
+            Color = style.TextColor,
+            ValueColor = vaultColor,
+        }
         lines[#lines + 1] = {Gap = true}
-        lines[#lines + 1] = {Text = if world.KillerType ~= "" then "Killer: " .. world.KillerType else "Killer", Color = style.Heading}
+        lines[#lines + 1] = {Text = "Killer", Value = if world.KillerType ~= "" then world.KillerType else nil, Color = style.Heading, ValueColor = style.Muted, Heading = true}
         if not world.KillerCharacter then
-            lines[#lines + 1] = {Text = "no killer found", Color = style.TextColor}
+            lines[#lines + 1] = {Text = "No killer found", Color = style.Muted}
         else
             for _, shown in hud.Shown do
-                local text, color = FormatValue(shown, hud.Values[shown.Attribute])
-                lines[#lines + 1] = {Text = shown.Name .. ": " .. text, Color = color}
+                local valText, valColor = FormatValue(shown, hud.Values[shown.Attribute])
+                lines[#lines + 1] = {Text = shown.Name, Value = valText, Color = style.TextColor, ValueColor = valColor}
             end
             lines[#lines + 1] = {Gap = true}
-            lines[#lines + 1] = {Text = "Perks", Color = style.Heading}
-            for _, perk in hud.Perks do lines[#lines + 1] = {Text = perk, Color = style.TextColor} end
-            if #hud.Perks == 0 then lines[#lines + 1] = {Text = "none found", Color = style.TextColor} end
+            lines[#lines + 1] = {Text = "Perks", Color = style.Heading, Heading = true}
+            for _, perk in hud.Perks do lines[#lines + 1] = {Text = "- " .. perk, Color = style.Muted} end
+            if #hud.Perks == 0 then lines[#lines + 1] = {Text = "No perks detected", Color = style.Muted} end
         end
         hud.Lines = lines
     end
 
+    local showCommonAttributes = false
     local function ReadNextAttribute()
         local killer = world.KillerCharacter
         if killer ~= hud.Killer or world.KillerType ~= hud.KillerType then
             hud.Killer, hud.KillerType, hud.Values, hud.ReadIndex = killer, world.KillerType, {}, 0
             local shownList = {}
             for _, shown in style.KillerAttributes[world.KillerType] or {} do shownList[#shownList + 1] = shown end
-            for _, shown in style.CommonAttributes do shownList[#shownList + 1] = shown end
+            if showCommonAttributes then
+                for _, shown in style.CommonAttributes do shownList[#shownList + 1] = shown end
+            end
             hud.Shown = shownList
         end
         if not killer or #hud.Shown == 0 then return end
@@ -2321,7 +2519,7 @@ do
         local x, y = mouse.X, mouse.Y
         if down and not hud.WasDown then
             local height = hud.Height or 0
-            if x >= hud.X + hud.Width - style.GripSize and x <= hud.X + hud.Width and y >= hud.Y + height - style.GripSize and y <= hud.Y + height then
+            if x >= hud.X + hud.Width - style.GripSize - 2 and x <= hud.X + hud.Width and y >= hud.Y + height - style.GripSize - 2 and y <= hud.Y + height then
                 hud.Drag, hud.OffsetX = "Resize", hud.X + hud.Width - x
             elseif x >= hud.X and x <= hud.X + hud.Width and y >= hud.Y and y <= hud.Y + style.TitleHeight then
                 hud.Drag, hud.OffsetX, hud.OffsetY = "Move", hud.X - x, hud.Y - y
@@ -2343,17 +2541,18 @@ do
         if killer ~= hud.PerkKiller then
             hud.PerkKiller, hud.Perks, hud.NextPerks = killer, {}, 0
         end
-        if not killer or now < hud.NextPerks then return end
-        hud.NextPerks = now + 5
-        local perks = {}
-        for _, child in killer:GetChildren() do
-            if child.ClassName == "Script" then
-                local name = string.match(child.Name, "^(.-)%s+%d+$")
-                if name and name ~= "" then perks[#perks + 1] = child.Name end
+        if killer and now >= hud.NextPerks then
+            hud.NextPerks = now + 5
+            local perks = {}
+            for _, child in killer:GetChildren() do
+                if child.ClassName == "Script" then
+                    local name = string.match(child.Name, "^(.-)%s+%d+$")
+                    if name and name ~= "" then perks[#perks + 1] = child.Name end
+                end
             end
+            table.sort(perks)
+            hud.Perks = perks
         end
-        table.sort(perks)
-        hud.Perks = perks
     end
 
     UpdateInfoHud = function(now)
@@ -2369,10 +2568,39 @@ do
         end
     end
 
+    local function TextWidth(entry, str)
+        local w = 0
+        for i = 1, #str do
+            local ch = string.sub(str, i, i)
+            if ch == "i" or ch == "l" or ch == "I" or ch == "1" or ch == "." or ch == ":" or ch == " " or ch == "|" then
+                w += 3.5
+            elseif ch == "f" or ch == "j" or ch == "r" or ch == "t" or ch == "/" or ch == "-" then
+                w += 4.5
+            elseif ch == "M" or ch == "W" or ch == "%" or ch == "m" or ch == "w" then
+                w += 8
+            elseif ch >= "A" and ch <= "Z" then
+                w += 7
+            else
+                w += 5.8
+            end
+        end
+        return math.ceil(w)
+    end
+
     RenderInfoHud = function(visible)
         if not visible then
             for _, entry in parts do Show(entry, false) end
-            for _, row in rows do Show(row, false) end
+            for i = 1, style.MaxLines do
+                Show(rows[i], false)
+                Show(vals[i], false)
+                Show(barsBg[i], false)
+                Show(barsFill[i], false)
+                Show(dividers[i], false)
+            end
+            for i = 1, #arrowLines do
+                Show(arrowLines[i].Left, false)
+                Show(arrowLines[i].Right, false)
+            end
             return
         end
         local lineCount, gaps = 0, 0
@@ -2380,28 +2608,124 @@ do
             if line.Gap then gaps += 1 else lineCount += 1 end
         end
         lineCount = math.min(lineCount, style.MaxLines)
-        local height = style.TitleHeight + 4 + lineCount * style.LineHeight + gaps * 4 + style.Padding
+        local height = style.TitleHeight + 8 + lineCount * style.LineHeight + gaps * 10 + style.Padding
         hud.Height = height
         Place(background, "Position", hud.X, hud.Y)
         Place(background, "Size", hud.Width, height)
+        Place(border, "Position", hud.X, hud.Y)
+        Place(border, "Size", hud.Width, height)
         Place(bar, "Position", hud.X, hud.Y)
         Place(bar, "Size", hud.Width, style.TitleHeight)
-        Place(grip, "Position", hud.X + hud.Width - style.GripSize, hud.Y + height - style.GripSize)
-        Place(grip, "Size", style.GripSize, style.GripSize)
-        Place(title, "Position", hud.X + style.Padding, hud.Y + 2)
+        Place(headerLine, "Position", hud.X + 1, hud.Y + style.TitleHeight)
+        Place(headerLine, "Size", hud.Width - 2, 1)
+        Place(title, "Position", hud.X + style.Padding, hud.Y + 7)
+        Place(grip1, "Position", hud.X + hud.Width - 6, hud.Y + height - 6)
+        Place(grip2, "Position", hud.X + hud.Width - 10, hud.Y + height - 6)
+        Place(grip3, "Position", hud.X + hud.Width - 6, hud.Y + height - 10)
         for _, entry in parts do Show(entry, true) end
 
-        local maxChars = math.max(math.floor((hud.Width - style.Padding * 2) / style.CharWidth), 4)
-        local y = hud.Y + style.TitleHeight + 4
-        local used = 0
+        local innerW = hud.Width - style.Padding * 2
+        local maxChars = math.max(math.floor(innerW / style.CharWidth), 6)
+        local y = hud.Y + style.TitleHeight + 8
+        local used, divUsed, arrowUsed = 0, 0, 0
         for _, line in hud.Lines do
             if line.Gap then
-                y += 4
+                if divUsed < style.MaxLines then
+                    divUsed += 1
+                    local d = dividers[divUsed]
+                    Place(d, "Position", hud.X + style.Padding, y + 4)
+                    Place(d, "Size", innerW, 1)
+                    Show(d, true)
+                end
+                y += 10
             elseif used < style.MaxLines then
                 used += 1
                 local row = rows[used]
+                local val = vals[used]
+                local bg = barsBg[used]
+                local fill = barsFill[used]
                 local text = line.Text
-                if #text > maxChars then text = string.sub(text, 1, maxChars - 2) .. ".." end
+                local valText = line.Value
+                if line.GenRow then
+                    local vw = 0
+                    if valText then
+                        Set(val, "Text", valText)
+                        Set(val, "Color", line.ValueColor or style.TextColor)
+                        vw = TextWidth(val, valText)
+                        Place(val, "Position", hud.X + hud.Width - style.Padding - vw, y)
+                        Show(val, true)
+                    else
+                        Show(val, false)
+                    end
+                    local arrowsW = 0
+                    if line.State == "Rising" then
+                        local count = math.clamp(line.Repairers or 1, 1, 3)
+                        arrowsW = count * 8 + 4
+                        local startX = hud.X + hud.Width - style.Padding - vw - arrowsW + 2
+                        for k = 1, count do
+                            if arrowUsed < #arrowLines then
+                                arrowUsed += 1
+                                local al = arrowLines[arrowUsed]
+                                local ax = startX + (k - 1) * 8
+                                local ay = y + 6
+                                Place(al.Left, "From", ax, ay + 4)
+                                Place(al.Left, "To", ax + 3, ay)
+                                Set(al.Left, "Color", style.Working)
+                                Show(al.Left, true)
+                                Place(al.Right, "From", ax + 3, ay)
+                                Place(al.Right, "To", ax + 6, ay + 4)
+                                Set(al.Right, "Color", style.Working)
+                                Show(al.Right, true)
+                            end
+                        end
+                    elseif line.State == "Falling" then
+                        arrowsW = 12
+                        local ax = hud.X + hud.Width - style.Padding - vw - arrowsW + 2
+                        local ay = y + 6
+                        if arrowUsed < #arrowLines then
+                            arrowUsed += 1
+                            local al = arrowLines[arrowUsed]
+                            Place(al.Left, "From", ax, ay)
+                            Place(al.Left, "To", ax + 3, ay + 4)
+                            Set(al.Left, "Color", style.Failing)
+                            Show(al.Left, true)
+                            Place(al.Right, "From", ax + 3, ay + 4)
+                            Place(al.Right, "To", ax + 6, ay)
+                            Set(al.Right, "Color", style.Failing)
+                            Show(al.Right, true)
+                        end
+                    end
+                    local barX = hud.X + style.Padding + 24
+                    local barW = math.max(36, innerW - 24 - vw - arrowsW - 6)
+                    local barY = y + 6
+                    Place(bg, "Position", barX, barY)
+                    Place(bg, "Size", barW, 5)
+                    Show(bg, true)
+                    local fillW = math.floor(barW * line.Progress + .5)
+                    if fillW > 0 then
+                        Place(fill, "Position", barX, barY)
+                        Place(fill, "Size", fillW, 5)
+                        Set(fill, "Color", line.BarColor or style.Done)
+                        Show(fill, true)
+                    else
+                        Show(fill, false)
+                    end
+                elseif valText then
+                    Set(val, "Text", valText)
+                    Set(val, "Color", line.ValueColor or style.TextColor)
+                    local vw = TextWidth(val, valText)
+                    Place(val, "Position", hud.X + hud.Width - style.Padding - vw, y)
+                    Show(val, true)
+                    Show(bg, false)
+                    Show(fill, false)
+                    local labelMax = math.max(math.floor((innerW - vw - 10) / style.CharWidth), 4)
+                    if #text > labelMax then text = string.sub(text, 1, labelMax - 2) .. ".." end
+                else
+                    Show(val, false)
+                    Show(bg, false)
+                    Show(fill, false)
+                    if #text > maxChars then text = string.sub(text, 1, maxChars - 2) .. ".." end
+                end
                 Place(row, "Position", hud.X + style.Padding, y)
                 Set(row, "Text", text)
                 Set(row, "Color", line.Color)
@@ -2409,7 +2733,17 @@ do
                 y += style.LineHeight
             end
         end
-        for i = used + 1, style.MaxLines do Show(rows[i], false) end
+        for i = used + 1, style.MaxLines do
+            Show(rows[i], false)
+            Show(vals[i], false)
+            Show(barsBg[i], false)
+            Show(barsFill[i], false)
+        end
+        for i = divUsed + 1, style.MaxLines do Show(dividers[i], false) end
+        for i = arrowUsed + 1, #arrowLines do
+            Show(arrowLines[i].Left, false)
+            Show(arrowLines[i].Right, false)
+        end
     end
 end
 
@@ -2428,15 +2762,18 @@ local function PrintStats(now)
 end
 
 local UpdateGifts, RenderGifts
+local giftRenderTick = 0
 
 do
     local gifts, marks = {}, {}
     local nextScan = 0
-    local scanInterval = .15
+    local scanInterval = .5
     local giftMaxDistance = 1000
     local giftMaxDistanceSq = giftMaxDistance * giftMaxDistance
     local bgColor = Color3.fromRGB(15, 15, 18)
     local giftMovingColor = Color3.fromRGB(255, 70, 70)
+    local giftFolder -- cached Folder instance under Christmas
+    local giftFolderCheckedAt = 0
 
     local function IsGift(name)
         name = string.lower(name)
@@ -2462,6 +2799,19 @@ do
         return part, part and part.Position, halfH
     end
 
+    -- Gifts live under map.Christmas.<folder containing "gift">. Cache the folder
+    -- and scan only its direct children instead of walking the whole workspace.
+    local function FindGiftFolder(map)
+        local christmas = map and map:FindFirstChild("Christmas")
+        if not christmas then return nil end
+        for _, child in christmas:GetChildren() do
+            if child.ClassName == "Folder" and IsGift(child.Name) then
+                return child
+            end
+        end
+        return nil
+    end
+
     local function AddGift(found, address, part, position, origin, halfH, carried)
         if not position then return end
         if origin then
@@ -2483,21 +2833,6 @@ do
         }
     end
 
-    local function AddFrom(container, found, depth, origin)
-        for _, child in container:GetChildren() do
-            if child.ClassName == "Model" then
-                if IsGift(child.Name) then
-                    local part, position, halfH = GiftInfo(child)
-                    AddGift(found, child.Address, part, position, origin, halfH, false)
-                elseif depth > 0 then
-                    AddFrom(child, found, depth - 1, origin)
-                end
-            elseif child.ClassName == "Folder" and depth > 0 then
-                AddFrom(child, found, depth - 1, origin)
-            end
-        end
-    end
-
     UpdateGifts = function(map, now)
         if now < nextScan then return end
         nextScan = now + scanInterval
@@ -2506,17 +2841,26 @@ do
             local camera = workspace.CurrentCamera
             origin = camera and camera.CFrame.Position
         end
-        local found = {}
-        -- every gift under the map's event folders (any folder name containing "gift")
-        local christmas = map and map:FindFirstChild("Christmas")
-        if christmas then
-            for _, child in christmas:GetChildren() do
-                if child.ClassName == "Folder" and IsGift(child.Name) then AddFrom(child, found, 2, origin) end
+        -- refresh folder cache every ~2s (folder can be recreated between rounds)
+        if now - giftFolderCheckedAt > 2 then
+            giftFolderCheckedAt = now
+            local candidate = FindGiftFolder(map)
+            if candidate ~= giftFolder then
+                giftFolder = candidate
             end
         end
-        -- gifts that left the folder: loose in the map/workspace or carried by a player
-        if map then AddFrom(map, found, 0, origin) end
-        AddFrom(workspace, found, 0, origin)
+        local found = {}
+        if giftFolder then
+            for _, child in giftFolder:GetChildren() do
+                if child.ClassName == "Model" then
+                    if IsGift(child.Name) then
+                        local part, position, halfH = GiftInfo(child)
+                        AddGift(found, child.Address, part, position, origin, halfH, false)
+                    end
+                end
+            end
+        end
+        -- also pick up gifts that were picked up / carried by players (they leave the folder)
         for _, player in Players:GetPlayers() do
             local character = player.Character
             if character then
@@ -2552,21 +2896,17 @@ do
                 corners[c] = line
                 allDrawings[#allDrawings + 1] = line
             end
-            local bg = Drawing.new("Circle")
-            bg.NumSides = 16
-            bg.Radius = 4.2
-            bg.Filled = true
-            bg.Color = bgColor
-            bg.Transparency = .85
-            bg.ZIndex = 12
-            bg.Visible = false
-            local dot = Drawing.new("Circle")
-            dot.NumSides = 16
-            dot.Radius = 2.6
-            dot.Filled = true
-            dot.Transparency = 1
-            dot.ZIndex = 13
-            dot.Visible = false
+            local arrowBg = Drawing.new("Triangle")
+            arrowBg.Filled = true
+            arrowBg.Color = bgColor
+            arrowBg.Transparency = .85
+            arrowBg.ZIndex = 12
+            arrowBg.Visible = false
+            local arrow = Drawing.new("Triangle")
+            arrow.Filled = true
+            arrow.Transparency = 1
+            arrow.ZIndex = 13
+            arrow.Visible = false
             local label = Drawing.new("Text")
             label.Text = ""
             label.Size = 12
@@ -2576,10 +2916,10 @@ do
             label.ZIndex = 14
             label.Visible = false
             allDrawings[#allDrawings + 1] = outline
-            allDrawings[#allDrawings + 1] = bg
-            allDrawings[#allDrawings + 1] = dot
+            allDrawings[#allDrawings + 1] = arrowBg
+            allDrawings[#allDrawings + 1] = arrow
             allDrawings[#allDrawings + 1] = label
-            marks[#marks + 1] = {Outline = outline, Corners = corners, Bg = bg, Dot = dot, Label = label, BoxVisible = false, DotVisible = false}
+            marks[#marks + 1] = {Outline = outline, Corners = corners, ArrowBg = arrowBg, Arrow = arrow, Label = label, BoxVisible = false, DotVisible = false}
         end
     end
 
@@ -2599,8 +2939,13 @@ do
     local function SetDotVisible(entry, show)
         if entry.DotVisible == show then return end
         entry.DotVisible = show
-        entry.Bg.Visible = show
-        entry.Dot.Visible = show
+        entry.ArrowBg.Visible = show
+        entry.Arrow.Visible = show
+    end
+
+    local function SetLabelVisible(entry, show)
+        if entry.LabelVisible == show then return end
+        entry.LabelVisible = show
         entry.Label.Visible = show
     end
 
@@ -2616,8 +2961,9 @@ do
         giftKeyWasDown = down
     end
 
-    RenderGifts = function(visible)
+    RenderGifts = function(visible, skipDraw)
         PollGiftBind()
+        if skipDraw then return end -- leave previous frame's drawings in place
         local used = 0
         if visible then
             local now = tick()
@@ -2625,8 +2971,9 @@ do
             local radiusX = math.max(40, centerX - 32)
             local radiusY = math.max(40, centerY - 32)
             for _, gift in gifts do
-                -- read live part position every frame so carried gifts move smoothly
-                if gift.Part then
+                -- only carried gifts need a live position read every frame;
+                -- static ones are updated by the scanner every scanInterval
+                if gift.Carried and gift.Part then
                     local ok, pos = pcall(function() return gift.Part.Position end)
                     if ok and pos and math.abs(pos.X) < 1e6 and math.abs(pos.Y) < 1e6 and math.abs(pos.Z) < 1e6 then
                         local mx, my, mz = pos.X - gift.X, pos.Y - gift.Y, pos.Z - gift.Z
@@ -2649,43 +2996,41 @@ do
                         entry.Color = color
                         entry.Outline.Color = color
                         for _, line in entry.Corners do line.Color = color end
-                        entry.Dot.Color = color
+                        entry.Arrow.Color = color
                         entry.Label.Color = color
                     end
-                    local top, topVis = WorldToScreen(Vector3.new(gift.X, gift.Y + gift.HalfH, gift.Z))
-                    local bot, botVis = WorldToScreen(Vector3.new(gift.X, gift.Y - gift.HalfH, gift.Z))
-                    if topVis and botVis then
-                        local cx = (top.X + bot.X) * .5
-                        local height = math.max(14, bot.Y - top.Y)
+                    local tx, ty = ProjectFast(gift.X, gift.Y + gift.HalfH, gift.Z)
+                    local bx2, by2 = ProjectFast(gift.X, gift.Y - gift.HalfH, gift.Z)
+                    if tx and bx2 then
+                        local cx = (tx + bx2) * .5
+                        local height = math.max(14, by2 - ty)
                         local width = math.max(18, height * .64)
-                        local left = cx - width * .5
-                        local right = left + width
-                        local bottomY = top.Y + height
-                        local arm = math.clamp(math.min(width, height) * .26, 5, 18)
+                        local left = math.floor(cx - width * .5 + .5)
+                        local topY = math.floor(ty + .5)
+                        local wInt = math.floor(width + .5)
+                        local hInt = math.floor(height + .5)
+                        local right = left + wInt
+                        local bottomY = topY + hInt
+                        local arm = math.floor(math.clamp(math.min(wInt, hInt) * .26, 5, 18) + .5)
 
-                        entry.Outline.Position = Vector2.new(left, top.Y)
-                        entry.Outline.Size = Vector2.new(width, height)
+                        entry.Outline.Position = Vector2.new(left, topY)
+                        entry.Outline.Size = Vector2.new(wInt, hInt)
                         local c = entry.Corners
-                        SetCorner(c, 1, left, top.Y + arm, left, top.Y)
-                        SetCorner(c, 2, left, top.Y, left + arm, top.Y)
-                        SetCorner(c, 3, right - arm, top.Y, right, top.Y)
-                        SetCorner(c, 4, right, top.Y, right, top.Y + arm)
+                        SetCorner(c, 1, left, topY + arm, left, topY)
+                        SetCorner(c, 2, left, topY, left + arm, topY)
+                        SetCorner(c, 3, right - arm, topY, right, topY)
+                        SetCorner(c, 4, right, topY, right, topY + arm)
                         SetCorner(c, 5, left, bottomY - arm, left, bottomY)
                         SetCorner(c, 6, left, bottomY, left + arm, bottomY)
                         SetCorner(c, 7, right - arm, bottomY, right, bottomY)
                         SetCorner(c, 8, right, bottomY, right, bottomY - arm)
-
-                        local mid = Vector2.new(cx, (top.Y + bottomY) * .5)
-                        entry.Bg.Radius = 4
-                        entry.Bg.Position = mid
-                        entry.Dot.Radius = 2.4
-                        entry.Dot.Position = mid
-                        entry.Label.Position = Vector2.new(cx, top.Y - 16)
-                        entry.Label.Text = string.format("GIFT · %dm", dist)
+                        entry.Label.Position = Vector2.new(math.floor(cx + .5), topY - 16)
+                        entry.Label.Text = string.format("Gift %dm", dist)
                         SetBoxVisible(entry, true)
-                        SetDotVisible(entry, true)
+                        SetDotVisible(entry, false)
+                        SetLabelVisible(entry, true)
                     else
-                        -- off-screen gift: small dot on the edge of the screen
+                        -- off-screen gift: directional triangle arrow + "Gift Xm" label on the edge of the screen
                         SetBoxVisible(entry, false)
                         local sx = dx * frame.RX + dy * frame.RY + dz * frame.RZ
                         local sy = -(dx * frame.UX + dy * frame.UY + dz * frame.UZ)
@@ -2695,14 +3040,19 @@ do
                         local edgeY = centerY + sy * scale
                         local len = math.sqrt(sx * sx + sy * sy)
                         local ux, uy = sx / len, sy / len
-                        local edgePos = Vector2.new(edgeX, edgeY)
-                        entry.Bg.Radius = 4.8
-                        entry.Bg.Position = edgePos
-                        entry.Dot.Radius = 3
-                        entry.Dot.Position = edgePos
-                        entry.Label.Position = Vector2.new(edgeX - ux * 18, edgeY - uy * 18 - 6)
-                        entry.Label.Text = tostring(dist) .. "m"
+                        local px, py = -uy, ux
+                        local tipX, tipY = edgeX + ux * 11, edgeY + uy * 11
+                        local baseX, baseY = edgeX - ux * 6, edgeY - uy * 6
+                        entry.ArrowBg.PointA = Vector2.new(math.floor(tipX + ux * 2 + .5), math.floor(tipY + uy * 2 + .5))
+                        entry.ArrowBg.PointB = Vector2.new(math.floor(baseX - ux * 1.5 + px * 9 + .5), math.floor(baseY - uy * 1.5 + py * 9 + .5))
+                        entry.ArrowBg.PointC = Vector2.new(math.floor(baseX - ux * 1.5 - px * 9 + .5), math.floor(baseY - uy * 1.5 - py * 9 + .5))
+                        entry.Arrow.PointA = Vector2.new(math.floor(tipX + .5), math.floor(tipY + .5))
+                        entry.Arrow.PointB = Vector2.new(math.floor(baseX + px * 7 + .5), math.floor(baseY + py * 7 + .5))
+                        entry.Arrow.PointC = Vector2.new(math.floor(baseX - px * 7 + .5), math.floor(baseY - py * 7 + .5))
+                        entry.Label.Position = Vector2.new(math.floor(edgeX - ux * 26 + .5), math.floor(edgeY - uy * 26 - 6 + .5))
+                        entry.Label.Text = string.format("Gift %dm", dist)
                         SetDotVisible(entry, true)
+                        SetLabelVisible(entry, true)
                     end
                 end
             end
@@ -2711,38 +3061,65 @@ do
             local entry = marks[index]
             SetBoxVisible(entry, false)
             SetDotVisible(entry, false)
+            SetLabelVisible(entry, false)
         end
     end
 end
-world.Blind = {NextLookup = 0, Hidden = false, Enabled = false}
+world.Blind = {NextLookup = 0, Hidden = false, Enabled = false, Effects = {}}
 do
     local blind = world.Blind
+    local postEffectEnabledOffset = 0xF0
 
     function blind.Restore()
         if blind.Hidden and blind.Address and guard.SameServer() then memory_write("byte", blind.Address + visibleOffset, 1) end
+        if blind.OverlayHidden and blind.OverlayAddress and guard.SameServer() then memory_write("byte", blind.OverlayAddress + visibleOffset, 1) end
         blind.Hidden = false
+        blind.OverlayHidden = false
+        table.clear(blind.Effects)
     end
     _G.MatchaVDBlindRestore = blind.Restore
 
     local function Lookup(now)
-        blind.NextLookup = now + 1
+        blind.NextLookup = now + .5
         local player = Players.LocalPlayer
         local gui = player and player:FindFirstChild("PlayerGui")
         local hud = gui and gui:FindFirstChild("Slasher")
         local container = hud and hud:FindFirstChild("Blind")
+        local overlay = container and container:FindFirstChild("Overlay")
         local address = container and container.Address
-        if address == blind.Address then return end
-        blind.Address, blind.Hidden = address, false
+        if address ~= blind.Address then
+            blind.Address, blind.Hidden = address, false
+        end
+        local overlayAddr = overlay and overlay.Address
+        if overlayAddr ~= blind.OverlayAddress then
+            blind.OverlayAddress, blind.OverlayHidden = overlayAddr, false
+        end
+        local cam = workspace.CurrentCamera
+        if cam then
+            for _, name in {"FlashBlindBlur", "FlashBlindColor"} do
+                local eff = cam:FindFirstChild(name)
+                blind.Effects[name] = eff and eff.Address or nil
+            end
+        end
     end
 
     function blind.Step(now)
         local enabled = world.Blind.Enabled and guard.SameServer()
-        if blind.Hidden and not enabled then blind.Restore() end
+        if (blind.Hidden or blind.OverlayHidden or next(blind.Effects) ~= nil) and not enabled then blind.Restore() end
         if not enabled then return end
         if now >= blind.NextLookup then Lookup(now) end
         if blind.Address and memory_read("byte", blind.Address + visibleOffset) == 1 then
             memory_write("byte", blind.Address + visibleOffset, 0)
             blind.Hidden = true
+        end
+        if blind.OverlayAddress and memory_read("byte", blind.OverlayAddress + visibleOffset) == 1 then
+            memory_write("byte", blind.OverlayAddress + visibleOffset, 0)
+            blind.OverlayHidden = true
+        end
+        for _, addr in pairs(blind.Effects) do
+            if Valid(addr) and memory_read("byte", addr + postEffectEnabledOffset) == 1 then
+                memory_write("byte", addr + postEffectEnabledOffset, 0)
+            end
         end
     end
 end
@@ -2754,14 +3131,14 @@ for i = 0, 35 do
 end
 
 function VD.DrawGroundCircle(cx, cy, cz, radius, color)
-    local firstX, firstY = Project(cx + radius, cy, cz)
+    local firstX, firstY = ProjectFast(cx + radius, cy, cz)
     local previousX, previousY = firstX, firstY
     for i = 1, 36 do
         local x, y
         if i == 36 then
             x, y = firstX, firstY
         else
-            x, y = Project(cx + VD.circleCos[i] * radius, cy, cz + VD.circleSin[i] * radius)
+            x, y = ProjectFast(cx + VD.circleCos[i] * radius, cy, cz + VD.circleSin[i] * radius)
         end
         if x and previousX then DrawLine(previousX, previousY, x, y, color) end
         previousX, previousY = x, y
@@ -2813,6 +3190,32 @@ local function Render()
                 if entry.Text ~= "" then DrawLabel(entry.Pose, entry.Text, color) end
             end
         end
+        if bGenRepairEta and world.LocalRoot then
+            local lp = world.LocalRoot.Position
+            if lp then
+                local best, bestDistSq = nil, 81
+                for _, entry in trackers.Generators.Entries do
+                    if not entry.Completed and entry.State == "Rising" and entry.Pose then
+                        local dx, dy, dz = entry.Pose.CX - lp.X, entry.Pose.CY - lp.Y, entry.Pose.CZ - lp.Z
+                        local d2 = dx * dx + dy * dy + dz * dz
+                        if d2 <= bestDistSq then
+                            best, bestDistSq = entry, d2
+                        end
+                    end
+                end
+                if best then
+                    local label
+                    if best.EtaEnd then
+                        local s = math.max(1, math.ceil(best.EtaEnd - tick()))
+                        local etaStr = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
+                        label = string.format("Repair: %s (%s)", etaStr, best.Text ~= "" and best.Text or "?")
+                    else
+                        label = string.format("Repairing (%s)", best.Text ~= "" and best.Text or "?")
+                    end
+                    DrawText(math.floor(frame.HalfWidth + .5), math.floor(frame.HalfHeight + 55), label, repairingColor)
+                end
+            end
+        end
         RenderMapEntities()
         if VD.bAutoParry or VD.bShowParryRange then VD.parryTuning.Poll() end
         if VD.bShowParryRange then
@@ -2830,7 +3233,9 @@ local function Render()
         end
         if bDaggerTrajectory or world.VeilAim.Enabled then RenderDaggerTrajectory() end
     end
-    RenderGifts(bGiftESP and frame.Ready and not vault.Scanning)
+    giftRenderTick += 1
+    local giftVisible = bGiftESP and frame.Ready and not vault.Scanning
+    RenderGifts(giftVisible, false)
     RenderInfoHud(bInfoHud and not vault.Scanning)
     if usedLines > wantedLines then wantedLines = usedLines end
     if usedTexts > wantedTexts then wantedTexts = usedTexts end
@@ -2884,10 +3289,7 @@ AddJob("Main", false, function()
             local started = os.clock()
             if paused then
                 paused = false
-                for _, tracker in trackers do ResetTracker(tracker) end
-                RestartWindows(now)
-                map, mapAddress, generatorFolder, nextMapCheck = nil, nil, nil, 0
-                world.NextRefresh, world.LocalRoot, world.KillerRoot, world.KillerCharacter = 0, nil, nil, nil
+                nextMapCheck, world.NextRefresh = 0, 0
             end
             GrowLines()
             GrowTexts()
@@ -2909,7 +3311,7 @@ AddJob("Main", false, function()
                 end
             end
             UpdateTracker(trackers.Generators, map, now)
-            if bGeneratorESP or bInfoHud then UpdateGenerators(tick()) end
+            if bGeneratorESP or bInfoHud or bGenRepairEta then UpdateGenerators(tick()) end
             if trackers.Generators.Address ~= generatorFolder then
                 generatorFolder = trackers.Generators.Address
                 RestartWindows(tick())
@@ -2955,14 +3357,16 @@ AddJob("Skill check", true, function()
     local player = game:GetService("Players").LocalPlayer
     local version = tostring(getrbxversion())
     local saved = _G.MatchaVDSkillLayout
-    local layout = saved and saved.Version == version and saved or nil
+    local expectedVisible = tonumber(O.GuiObject and O.GuiObject.Visible) or visibleOffset
+    local layout = saved and saved.Version == version and saved.Visible == expectedVisible and saved or nil
+    if saved and not layout then _G.MatchaVDSkillLayout = nil end
     -- (hardcoded layouts removed: they were wrong for newer builds; detection below finds the right one)
     local visibleOffsetUsed = layout and layout.Visible
     local guiRotationOffset = layout and layout.Rotation
     local candidates = {}
     do
         local added = {}
-        for _, visible in {tonumber(O.GuiObject and O.GuiObject.Visible) or visibleOffset, visibleOffset, 0x575, 0x595} do
+        for _, visible in {expectedVisible, visibleOffset} do
             if not added[visible] then
                 added[visible] = true
                 candidates[#candidates + 1] = {Visible = visible, Rotation = visible - 0x19, Rises = 0}
@@ -3021,7 +3425,7 @@ AddJob("Skill check", true, function()
         if (oldCheck and (not check or check.Address ~= oldCheck.Address))
             or (oldLine and (not line or line.Address ~= oldLine.Address))
             or (oldGoal and (not goal or goal.Address ~= oldGoal.Address)) then
-            pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, nil, 0, 0, 0, nil
+            pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle, pendingDelay = false, nil, 0, 0, 0, nil, nil
         end
     end
 
@@ -3086,6 +3490,9 @@ AddJob("Skill check", true, function()
     local speedSamples, lastDir, pressToken, lastStepAt, stepInterval, pendingDelay = {}, 0, 0, 0, 0.05, nil
     local function PressSpace(needle, zone, diff, speed, finalDelay)
         VD.SkillLog("PRESS needle=%.1f goal=%.1f diff=%.1f speed=%.0f deg/s delay=%.3fs", needle, zone, diff, speed, finalDelay)
+        VD.SkillHistoryCount = (VD.SkillHistoryCount or 0) + 1
+        table.insert(VD.SkillHistory, 1, string.format("#%d  %.0f deg  delay %dms", VD.SkillHistoryCount, diff, math.floor(finalDelay * 1000 + .5)))
+        if #VD.SkillHistory > 4 then table.remove(VD.SkillHistory, 5) end
         skillPressed = {Time = tick(), Diff = diff, Goal = zone}
         pressToken += 1
         local token = pressToken
@@ -3172,14 +3579,15 @@ AddJob("Skill check", true, function()
                 local diff = zone and Angle(needle - zone)
                 if zone and not pressed then
                     if pendingDelay == nil then
-                        pendingDelay = VD.bSkillRandomDelay and (math.random(15, 50) / 1000) or 0
+                        pendingDelay = VD.bSkillRandomDelay and (math.random(15, 50) / 1000) or (VD.bSkillFixedDelay or 0)
                     end
-                    local effectiveSpeed = (avgSpeed ~= 0) and math.abs(avgSpeed) or 280
-                    local delayLead = math.clamp(effectiveSpeed * pendingDelay, 0, 22)
+                    local effectiveSpeed = (avgSpeed ~= 0) and math.clamp(math.abs(avgSpeed), 200, 320) or 280
+                    local delayLead = math.clamp(effectiveSpeed * pendingDelay, 0, 15)
                     if lastDir > 0 then
-                        -- Press with delay compensation so random 15-50ms delay still lands in Great (102–116°)
-                        local lookahead = math.clamp(step * 0.75, 0, 14)
-                        if (diff + lookahead + delayLead >= 106 and diff <= 116) or (diff >= 102 and diff <= 159) then
+                        -- Press with delay compensation targeting 111° (inside Great 102–116°)
+                        -- so slight early wakeups don't land 1ms before 102°
+                        local lookahead = math.clamp(step * 0.35, 0, 6)
+                        if (diff + lookahead + delayLead >= 111 and diff <= 116) or (diff >= 103 and diff <= 159) then
                             pressed = true
                             PressSpace(needle, zone, diff, avgSpeed, pendingDelay)
                         end
@@ -3454,6 +3862,15 @@ end
 local uiSource = httpget("https://raw.githubusercontent.com/tester945/KdmFTiAR/refs/heads/main/UIlib.lua")
 if uiSource == "" and isfile("MatchaUI.lua") then uiSource = readfile("MatchaUI.lua") end
 if uiSource ~= "" then
+    -- UIlib uses task.wait(1 / 60) which jitters at ~30 Hz in Matcha; drive Window:Step() on Heartbeat (58 Hz)
+    uiSource = string.gsub(uiSource,
+        "task%.spawn%(function%(%)%s*while self%.Alive do%s*self:Step%(%)%s*task%.wait%(1 / 60%)%s*end%s*end%)",
+        "self.__hb = game:GetService(\"RunService\").Heartbeat:Connect(function() if self.Alive then self:Step() end end)",
+        1)
+    uiSource = string.gsub(uiSource,
+        "self%.Alive = false",
+        "self.Alive = false; if self.__hb then self.__hb:Disconnect(); self.__hb = nil end",
+        1)
     -- UIlib.lua shadows `open` in DrawPopup for color pickers, dropping `open.Anim` (causes nil <= 0 at line 563)
     uiSource = string.gsub(uiSource, "H = open%.H}", "H = open.H, Anim = open.Anim}", 1)
     -- rename Menu section to Config and use pure-Luau JSON fallback when HttpService is nil
@@ -3466,43 +3883,18 @@ if uiSource ~= "" then
         'elseif drag%.Kind == "slider" then',
         'elseif drag.Kind == "scroll" then\n        drag.Section.Scroll = math.clamp((m.Y - drag.Y) / math.max(drag.H, 1), 0, 1) * drag.Max\n    elseif drag.Kind == "slider" then',
         1)
-    local oldSectionBlock = [[    local section = tab.Sections[tab.Current]
-    local count = 0
-    if section then
-        local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
-        self.DrawAlpha = self.Alpha * switch
-        local rx, rw, ry, bottom = cx + 12, cw - 24, py + 8 + (1 - switch) * 10, py + ph - 6
-        local blocked = self.Blocked
-        for _, c in section.Controls do
-            local shown = not c.Show or c.Show(self)
-            if shown then count += 1 end
-            if c.SeenFrame ~= self.Frame - 1 then c.Appear = nil end
-            c.SeenFrame = self.Frame
-            c.Appear = Approach(c.Appear, if shown then 1 else 0, self.Dt, 16)
-            if c.Appear > 0 then
-                local e = EaseOut(c.Appear)
-                local height = controlHeights[c.Type] or 28
-                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
-                if ry + height <= bottom then
-                    local centreY = ry + height / 2
-                    self.DrawAlpha = self.Alpha * switch * e
-                    if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
-                    self.Blocked = blocked or not shown or e < 1
-                    drawers[c.Type](self, c, rx, ry, rw)
-                    self.RowScale = nil
-                end
-                ry += (height + 4) * e
-            end
-        end
-        self.Blocked = blocked
+    local oldTwoColStart = [[    local chipX = cx]]
+    local oldTwoColEnd = [[        self.Blocked = blocked
         self.DrawAlpha = self.Alpha
     end]]
-    local newSectionBlock = [[    local section = tab.Sections[tab.Current]
+    local newTwoColBlock = [[    local py, ph = y + 46, h - 46 - footerHeight
     local count = 0
-    if section then
-        local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
-        self.DrawAlpha = self.Alpha * switch
-        local totalH = 0
+    local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
+    local cards = {}
+    local colH = {0, 0}
+    for _, section in tab.Sections do
+        local secH = 38
+        local hasVisible = false
         for _, c in section.Controls do
             local shown = not c.Show or c.Show(self)
             if shown then count += 1 end
@@ -3510,61 +3902,95 @@ if uiSource ~= "" then
             c.SeenFrame = self.Frame
             c.Appear = Approach(c.Appear, if shown then 1 else 0, self.Dt, 16)
             if c.Appear > 0 then
+                hasVisible = true
                 local e = EaseOut(c.Appear)
                 local height = controlHeights[c.Type] or 28
                 if c.Type == "label" and c.Options.Height then height = c.Options.Height end
-                totalH += (height + 4) * e
+                secH += (height + 4) * e
             end
         end
-        local viewH = math.max(ph - 14, 1)
-        local maxScroll = math.max(0, totalH - viewH)
-        section.Scroll = math.clamp(section.Scroll or 0, 0, maxScroll)
-        if maxScroll > 0 and not self.Blocked and self:Hover(cx, py, cw, ph) then
-            if iskeypressed(0x28) then section.Scroll = math.min(maxScroll, section.Scroll + 260 * self.Dt) end
-            if iskeypressed(0x26) then section.Scroll = math.max(0, section.Scroll - 260 * self.Dt) end
+        if hasVisible or #section.Controls == 0 then
+            local col = if colH[1] <= colH[2] then 1 else 2
+            cards[#cards + 1] = {Section = section, Col = col, Top = colH[col], Height = secH}
+            colH[col] += secH + 10
         end
-        local rx, rw = cx + 12, cw - (if maxScroll > 0 then 32 else 24)
-        local ry, bottom = py + 8 + (1 - switch) * 10 - section.Scroll, py + ph - 6
-        local blocked = self.Blocked
-        for _, c in section.Controls do
-            if c.Appear and c.Appear > 0 then
-                local shown = not c.Show or c.Show(self)
-                local e = EaseOut(c.Appear)
-                local height = controlHeights[c.Type] or 28
-                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
-                if ry >= py + 2 and ry + height <= bottom then
-                    local centreY = ry + height / 2
-                    self.DrawAlpha = self.Alpha * switch * e
-                    if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
-                    self.Blocked = blocked or not shown or e < 1
-                    drawers[c.Type](self, c, rx, ry, rw)
-                    self.RowScale = nil
+    end
+    local totalH = math.max(colH[1], colH[2])
+    local viewH = math.max(ph - 4, 1)
+    local maxScroll = math.max(0, totalH - viewH)
+    tab.Scroll = math.clamp(tab.Scroll or 0, 0, maxScroll)
+    if maxScroll > 0 and not self.Blocked and self:Hover(cx, py, cw, ph) then
+        if iskeypressed(0x28) then tab.Scroll = math.min(maxScroll, tab.Scroll + 260 * self.Dt) end
+        if iskeypressed(0x26) then tab.Scroll = math.max(0, tab.Scroll - 260 * self.Dt) end
+    end
+    local contentW = cw - (if maxScroll > 0 then 10 else 0)
+    local colW = math.floor((contentW - 10) / 2)
+    local colX = {cx, cx + colW + 10}
+    local baseY = py + (1 - switch) * 10 - tab.Scroll
+    local bottom = py + ph - 2
+    local blocked = self.Blocked
+    for _, card in cards do
+        local section = card.Section
+        local cxCard = colX[card.Col]
+        local cyCard = baseY + card.Top
+        local chCard = card.Height
+        if cyCard + chCard > py and cyCard < bottom then
+            local drawTop = math.max(cyCard, py)
+            local drawBot = math.min(cyCard + chCard, bottom)
+            local drawH = drawBot - drawTop
+            if drawH >= 12 then
+                self.DrawAlpha = self.Alpha * switch
+                self:Rect(cxCard, drawTop, colW, drawH, theme.Panel, 8, 101)
+                self:Rect(cxCard, drawTop, colW, drawH, theme.Off, 8, 102, false, .55)
+            end
+            if cyCard >= py - 2 and cyCard + 28 <= bottom then
+                self:Text(section.Name, cxCard + 12, cyCard + 10, 13, theme.Text, 103)
+                self:Rect(cxCard + 10, cyCard + 30, colW - 20, 1, theme.Off, 0, 102, true, .45)
+            end
+            local rx, rw = cxCard + 10, colW - 20
+            local ry = cyCard + 36
+            for _, c in section.Controls do
+                if c.Appear and c.Appear > 0 then
+                    local shown = not c.Show or c.Show(self)
+                    local e = EaseOut(c.Appear)
+                    local height = controlHeights[c.Type] or 28
+                    if c.Type == "label" and c.Options.Height then height = c.Options.Height end
+                    if ry >= py + 2 and ry + height <= bottom then
+                        local centreY = ry + height / 2
+                        self.DrawAlpha = self.Alpha * switch * e
+                        if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
+                        self.Blocked = blocked or not shown or e < 1
+                        drawers[c.Type](self, c, rx, ry, rw)
+                        self.RowScale = nil
+                    end
+                    ry += (height + 4) * e
                 end
-                ry += (height + 4) * e
             end
         end
-        self.Blocked = blocked
-        self.DrawAlpha = self.Alpha
-        if maxScroll > 0 then
-            local trackX, trackY, trackH = cx + cw - 8, py + 6, math.max(ph - 12, 10)
-            local thumbH = math.max(20, trackH * (viewH / totalH))
-            local frac = section.Scroll / maxScroll
-            local thumbY = trackY + (trackH - thumbH) * frac
-            local dragging = self.Drag and self.Drag.Kind == "scroll" and self.Drag.Section == section
-            local hovering = not blocked and self:Hover(trackX - 6, trackY, 14, trackH)
-            self:Rect(trackX, trackY, 4, trackH, theme.Main, 2, 102, true, .6)
-            self:Rect(trackX, thumbY, 4, thumbH, if dragging or hovering then theme.Accent else theme.Off, 2, 103)
-            if not blocked and self.Mouse.Clicked and hovering then
-                local clickFrac = math.clamp((self.Mouse.Y - trackY - thumbH * .5) / math.max(trackH - thumbH, 1), 0, 1)
-                section.Scroll = clickFrac * maxScroll
-                self.Drag = {Kind = "scroll", Section = section, Y = trackY + thumbH * .5, H = math.max(trackH - thumbH, 1), Max = maxScroll}
-            end
+    end
+    self.Blocked = blocked
+    self.DrawAlpha = self.Alpha
+    if maxScroll > 0 then
+        local trackX, trackY, trackH = cx + cw - 5, py + 4, math.max(ph - 8, 10)
+        local thumbH = math.max(20, trackH * (viewH / totalH))
+        local frac = tab.Scroll / maxScroll
+        local thumbY = trackY + (trackH - thumbH) * frac
+        local dragging = self.Drag and self.Drag.Kind == "scroll" and self.Drag.Section == tab
+        local hovering = not blocked and self:Hover(trackX - 6, trackY, 14, trackH)
+        self:Rect(trackX, trackY, 4, trackH, theme.Main, 2, 102, true, .6)
+        self:Rect(trackX, thumbY, 4, thumbH, if dragging or hovering then theme.Accent else theme.Off, 2, 103)
+        if not blocked and self.Mouse.Clicked and hovering then
+            local clickFrac = math.clamp((self.Mouse.Y - trackY - thumbH * .5) / math.max(trackH - thumbH, 1), 0, 1)
+            tab.Scroll = clickFrac * maxScroll
+            self.Drag = {Kind = "scroll", Section = tab, Y = trackY + thumbH * .5, H = math.max(trackH - thumbH, 1), Max = maxScroll}
         end
     end]]
     do
-        local idx = string.find(uiSource, oldSectionBlock, 1, true)
-        if idx then
-            uiSource = string.sub(uiSource, 1, idx - 1) .. newSectionBlock .. string.sub(uiSource, idx + #oldSectionBlock)
+        local s1 = string.find(uiSource, oldTwoColStart, 1, true)
+        local s2 = s1 and string.find(uiSource, oldTwoColEnd, s1, true)
+        if s1 and s2 then
+            local e2 = s2 + #oldTwoColEnd - 1
+            uiSource = string.sub(uiSource, 1, s1 - 1) .. newTwoColBlock .. string.sub(uiSource, e2 + 1)
         end
     end
     loadstring(uiSource)()
@@ -3584,7 +4010,9 @@ if UILib and UILib.Theme then
     theme.AccentBright = Color3.fromRGB(180, 180, 180) -- #b4b4b4
 end
 if UILib then
-    local window = UILib.new({Title = "Andris", Subtitle = "Violence District", Version = "Fork", Folder = "AndrisMatchaVD", Footer = "", BlockInput = true})
+    local window = UILib.new({Title = "Andris", Subtitle = "Violence District", Version = "Fork", Folder = "AndrisMatchaVD", Footer = "", BlockInput = true, Width = 680, Height = 460})
+    if window.Width < 620 then window.Width = 680 end
+    if window.Height < 420 then window.Height = 460 end
     uiWindow = window
     -- a saved window position can end up off-screen (menu looks hidden): pull it back in
     do
@@ -3605,13 +4033,24 @@ if UILib then
 
     local mainTab = window:tab("Main")
     local main = mainTab:section("Main")
-    main:toggle({Name = "Auto skill check", Flag = "vd_skill", Default = bAutoSkillCheck, Callback = Bool(function(v) bAutoSkillCheck = v end)})
-    main:toggle({Name = "Skill check random delay (15-50ms)", Flag = "vd_skill_rand", Default = VD.bSkillRandomDelay, Callback = Bool(function(v) VD.bSkillRandomDelay = v end)})
-    main:toggle({Name = "Auto crouch (against Abysswalker)", Flag = "vd_crouch2", Default = bAutoCrouch, Callback = Bool(function(v) bAutoCrouch = v end)})
+    main:toggle({Name = "Auto crouch (Abysswalker)", Flag = "vd_crouch2", Default = bAutoCrouch, Callback = Bool(function(v) bAutoCrouch = v end)})
     main:toggle({Name = "Hide flashlight blind", Flag = "vd_blind", Default = world.Blind.Enabled, Callback = Bool(function(v) world.Blind.Enabled = v end)})
 
+    local skillSec = mainTab:section("Skill check")
+    skillSec:toggle({Name = "Auto skill check", Flag = "vd_skill", Default = bAutoSkillCheck, Callback = Bool(function(v) bAutoSkillCheck = v end)})
+    skillSec:toggle({Name = "Random delay (15-50ms)", Flag = "vd_skill_rand", Default = VD.bSkillRandomDelay, Callback = Bool(function(v) VD.bSkillRandomDelay = v end)})
+    skillSec:slider({Name = "Skill check delay", Flag = "vd_skill_delay", Min = 0, Max = 100, Step = 5, Format = "%d ms", Default = 0, Show = function() return not VD.bSkillRandomDelay end, Callback = function(v)
+        VD.bSkillFixedDelay = math.clamp(tonumber(v) or 0, 0, 100) / 1000
+    end})
+    skillSec:label({Height = 16, Size = 11, Accent = true, Label = function() return "Recent skill checks:" end})
+    skillSec:label({Height = 16, Size = 11, Label = function() return VD.SkillHistory[1] or "No skill checks yet" end})
+    for idx = 2, 4 do
+        local i = idx
+        skillSec:label({Height = 16, Size = 11, Show = function() return VD.SkillHistory[i] ~= nil end, Label = function() return VD.SkillHistory[i] end})
+    end
+
     local aiming = mainTab:section("Veil aimbot")
-    aiming:toggle({Name = "Veil aimbot", Flag = "vd_veil_aim", Default = world.VeilAim.Enabled, Callback = Bool(function(v) world.VeilAim.Enabled = v end)})
+    aiming:toggle({Name = "Aimbot", Flag = "vd_veil_aim", Default = world.VeilAim.Enabled, Callback = Bool(function(v) world.VeilAim.Enabled = v end)})
     aiming:keybind({Name = "Aimbot key (hold)", Flag = "vd_veil_kb", Default = 0x06})
     world.VeilAim.KeyHeld = function() return window:keyHeld("vd_veil_kb") end
     aiming:slider({Name = "Aimbot FOV (degrees)", Flag = "vd_veil_fov", Min = 5, Max = 180, Default = world.VeilAim.Fov, Callback = function(v)
@@ -3644,6 +4083,7 @@ if UILib then
 
     local hudSec = visualTab:section("HUD")
     hudSec:toggle({Name = "Info HUD", Flag = "vd_hud", Default = bInfoHud, Callback = Bool(function(v) bInfoHud = v end)})
+    hudSec:toggle({Name = "Generator repair timer", Flag = "vd_gen_eta", Default = bGenRepairEta, Callback = Bool(function(v) bGenRepairEta = v end)})
     hudSec:toggle({Name = "Veil dagger trajectory", Flag = "vd_dagger2", Default = bDaggerTrajectory, Callback = Bool(function(v) bDaggerTrajectory = v end)})
 
     local highlighting = visualTab:section("Highlighting")
@@ -3726,8 +4166,13 @@ else
     print("[MatchaVD] UI library failed to load, running without a menu")
 end
 
+local lastRenderAt = 0
 _G.MatchaVDConnection = RunService.RenderStepped:Connect(function()
-    if Running() then Render() end
+    if not Running() then return end
+    local now = os.clock()
+    if now - lastRenderAt < 1 / 120 then return end
+    lastRenderAt = now
+    Render()
 end)
 
 print("[MatchaVD] loaded")
