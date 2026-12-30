@@ -1418,10 +1418,28 @@ do
         ["101443662521580"] = "Throw",
         ["127622545856523"] = "Throw",
     }
-    local charge = {Max = 163.5, Min = 68, PerSecond = 156, Offset = 6.3}
+    local charge = {Max = 163.5, Min = 68, PerSecond = 156, Offset = 6.3, LastSpeed = 68, ReleaseUntil = 0}
+    local function UpdateCharge(now, leftHeld)
+        if leftHeld then
+            charge.HeldSince = charge.HeldSince or now
+            local spd = math.clamp((now - charge.HeldSince) * charge.PerSecond + charge.Offset, charge.Min, charge.Max)
+            charge.LastSpeed = spd
+            charge.ReleaseUntil = now + 0.25
+        else
+            charge.HeldSince = nil
+            if now > charge.ReleaseUntil then
+                charge.LastSpeed = charge.Min
+            end
+        end
+    end
     local function ChargeAt(now)
-        local held = if charge.HeldSince then now - charge.HeldSince else 0
-        return math.clamp(held * charge.PerSecond + charge.Offset, charge.Min, charge.Max)
+        if charge.HeldSince then
+            return math.clamp((now - charge.HeldSince) * charge.PerSecond + charge.Offset, charge.Min, charge.Max)
+        end
+        if now <= charge.ReleaseUntil then
+            return charge.LastSpeed
+        end
+        return charge.Min
     end
     local daggerGravity = 96.5
     local daggerLag = 0.0375
@@ -1809,7 +1827,7 @@ do
             end
         end
         local leftHeld = ismouse1pressed() == true
-        if leftHeld then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
+        UpdateCharge(now, leftHeld)
         local isVeil = world.KillerType == "Veil" and world.KillerCharacter ~= nil
         local spearMode = isVeil and ReadAttribute(world.KillerCharacter, "spearmode") == true
         local spearEquipped = spearMode or (isVeil and ReadAttribute(world.KillerCharacter, "VeilSpearEquipped") == true)
@@ -1871,7 +1889,7 @@ do
     end
 
     RenderDaggerTrajectory = function(now)
-        if ismouse1pressed() == true then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
+        UpdateCharge(now, ismouse1pressed() == true)
         for i = 1, #throwers do
             local thrower = throwers[i]
             if thrower.IsLocal then
