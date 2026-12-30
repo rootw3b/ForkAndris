@@ -993,12 +993,11 @@ local function ProjectVec(vec, wx, wy, wz)
     return ProjectFast(wx, wy, wz)
 end
 
+-- Dense geometry projection (zero Vector3 allocations, matches VisualEngine math)
 local function ProjectSmooth(wx, wy, wz, minDepth)
     local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
     local depth = x * frame.LX + y * frame.LY + z * frame.LZ
     if depth < (minDepth or 0.1) then return nil end
-    local sp, vis = WorldToScreen(Vector3.new(wx, wy, wz))
-    if vis then return sp.X, sp.Y end
     local scale = frame.Focal / depth
     return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale,
            frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
@@ -1641,8 +1640,8 @@ do
 
     local function SolvePitch(speed, distance, rise)
         local low, high = -1.4, 1.4
-        for _ = 1, 40 do
-            local third = (high - low) / 3
+        for _ = 1, 18 do
+            local third = (high - low) * 0.33333333
             if ArcHeight(speed, distance, low + third) < ArcHeight(speed, distance, high - third) then
                 low += third
             else
@@ -1652,7 +1651,7 @@ do
         local peak = (low + high) * 0.5
         if ArcHeight(speed, distance, peak) < rise then return nil end
         low, high = -1.4, peak
-        for _ = 1, 40 do
+        for _ = 1, 18 do
             local middle = (low + high) * 0.5
             if ArcHeight(speed, distance, middle) < rise then low = middle else high = middle end
         end
@@ -1692,9 +1691,19 @@ do
         return Vector3.new(fx * cosA, math.sin(angle), fz * cosA)
     end
 
+    local lastSteerAt = 0
     world.VeilAim.Steer = function(camera, position, look, want)
         if look:Dot(want) > 0.999999 or not Running() then return end
-        local blended = look + (want - look) * world.VeilAim.Speed
+        local spd = world.VeilAim.Speed
+        if spd >= 0.999 then
+            camera.lookAt(position, position + want)
+            return
+        end
+        local now = tick()
+        local dt = math.clamp(now - lastSteerAt, 0.001, 0.05)
+        lastSteerAt = now
+        local alpha = 1 - (1 - spd) ^ (dt * 60)
+        local blended = look + (want - look) * alpha
         if blended.Magnitude < 1e-4 then return end
         camera.lookAt(position, position + blended.Unit)
     end
@@ -3191,9 +3200,9 @@ SpawnLoop("Main", function()
                 paused = false
                 nextMapCheck, world.NextRefresh = 0, 0
             end
-            if SyncUI then SyncUI() end
             if now >= world.NextRefresh then
                 world.NextRefresh = NextSlot(now, 0)
+                if SyncUI then SyncUI() end
                 RefreshWorld(now)
                 now = tick()
             end
@@ -3748,7 +3757,6 @@ if UI and UI.AddTab then
             colWin = ColorToArr(windowColor),
             colTrap = ColorToArr(trapColor),
             colZombie = ColorToArr(zombieColor),
-            colGift = ColorToArr(giftColor),
             colDagS = ColorToArr(daggerColor),
             colDagE = ColorToArr(daggerEndColor),
             colXhair = ColorToArr(crosshairColor),
@@ -3793,7 +3801,6 @@ if UI and UI.AddTab then
         windowColor = ArrToColor(data.colWin, windowColor)
         trapColor = ArrToColor(data.colTrap, trapColor)
         zombieColor = ArrToColor(data.colZombie, zombieColor)
-        giftColor = ArrToColor(data.colGift, giftColor)
         daggerColor = ArrToColor(data.colDagS, daggerColor)
         daggerEndColor = ArrToColor(data.colDagE, daggerEndColor)
         crosshairColor = ArrToColor(data.colXhair, crosshairColor)
@@ -3875,7 +3882,7 @@ if UI and UI.AddTab then
             return
         end
 
-        local vKey = if vaultKbWidget then ToVK(vaultKbWidget:GetKey()) else savedKeys.vault
+        local vKey = savedKeys.vault
         if vKey ~= 0 then
             local down = iskeypressed(vKey) == true
             if down and not vaultKeyWasDown then
@@ -3892,8 +3899,8 @@ if UI and UI.AddTab then
             vaultKeyWasDown = false
         end
 
-        local gKey = if giftKbWidget then ToVK(giftKbWidget:GetKey()) else savedKeys.gift
-        if gKey ~= 0 and (UI.GetValue("vd_gift_bind") ~= false) then
+        local gKey = savedKeys.gift
+        if gKey ~= 0 then
             local down = iskeypressed(gKey) == true
             if down and not giftKeyWasDown then
                 bGiftESP = not bGiftESP
@@ -3908,12 +3915,9 @@ if UI and UI.AddTab then
     end
 
     world.VeilAim.KeyHeld = function()
-        if veilKbWidget then
-            local k = ToVK(veilKbWidget:GetKey())
-            if k ~= 0 and iskeypressed(k) == true then return true end
-            return veilKbWidget:IsEnabled() == true
-        end
-        return savedKeys.veil ~= 0 and iskeypressed(savedKeys.veil) == true
+        if savedKeys.veil ~= 0 and iskeypressed(savedKeys.veil) == true then return true end
+        if veilKbWidget then return veilKbWidget:IsEnabled() == true end
+        return false
     end
 
     IsGiftActive = function()
@@ -3961,7 +3965,6 @@ if UI and UI.AddTab then
     local function cbZombieESP(v) bZombieESP = v == true; configDirty = true end
     local function cbZombieColor(c) if c then zombieColor = c; configDirty = true end end
     local function cbGiftESP(v) bGiftESP = v == true; configDirty = true end
-    local function cbGiftColor(c) if c then giftColor = c; configDirty = true end end
     local function cbInfoHud(v) bInfoHud = v == true; configDirty = true end
     local function cbGenEta(v) bGenRepairEta = v == true; configDirty = true end
     local function cbDagger(v) bDaggerTrajectory = v == true; configDirty = true end
@@ -4033,9 +4036,6 @@ if UI and UI.AddTab then
         local main = tab:Section("Main", "Left")
         main:Toggle("vd_crouch2", "Auto crouch (Abysswalker)", bAutoCrouch, cbAutoCrouch)
         main:Toggle("vd_blind", "Hide flashlight blind", world.Blind.Enabled, cbBlind)
-        main:Toggle("vd_gift_bind", "Gift ESP bind", true)
-        giftKbWidget = main:Keybind("vd_gift_kb", savedKeys.gift, "click")
-        if not keysApplied.gift then keysApplied.gift = true; giftKbWidget:SetKey(savedKeys.gift) end
 
         local skillSec = tab:Section("Skill check", "Left")
         skillSec:Toggle("vd_skill", "Auto skill check", bAutoSkillCheck, cbSkillCheck)
@@ -4090,7 +4090,8 @@ if UI and UI.AddTab then
         esp:Toggle("vd_zombie", "Cure zombie skeleton ESP", bZombieESP, cbZombieESP)
         esp:ColorPicker("vd_zombie_col", zombieColor.R, zombieColor.G, zombieColor.B, 1, cbZombieColor)
         esp:Toggle("vd_gift_esp", "Gift ESP", bGiftESP, cbGiftESP)
-        esp:ColorPicker("vd_gift_col", giftColor.R, giftColor.G, giftColor.B, 1, cbGiftColor)
+        giftKbWidget = esp:Keybind("vd_gift_kb", savedKeys.gift, "click")
+        if not keysApplied.gift then keysApplied.gift = true; giftKbWidget:SetKey(savedKeys.gift) end
 
         local hudSec = tab:Section("HUD", "Right")
         hudSec:Toggle("vd_hud", "Info HUD", bInfoHud, cbInfoHud)
