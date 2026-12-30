@@ -83,6 +83,13 @@ local outlineThickness = 1.5
 
 local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0, Ready = false, Scanning = false}
 
+-- The menu and the HUD should always describe the same state.
+function vault.Status()
+    if vault.Scanning then return "Scanning..." end
+    if not vault.Ready then return "Not scanned" end
+    return if vault.Enabled then "ON" else "OFF"
+end
+
 local runId = tick()
 _G.MatchaVDRunId = runId
 local allDrawings = {}
@@ -970,9 +977,17 @@ local function UpdateCamera(now)
         frame.HalfWidth, frame.HalfHeight = viewport.X * 0.5, viewport.Y * 0.5
     end
     local fov = camera.FieldOfView
-    if fov ~= frame.LastFov or frame.HalfHeight ~= frame.LastHalfH then
+    if fov ~= frame.LastFov or frame.HalfHeight ~= frame.LastHalfH or frame.HalfWidth ~= frame.LastHalfW then
+        frame.LastHalfW = frame.HalfWidth
         frame.LastFov, frame.LastHalfH = fov, frame.HalfHeight
         frame.Focal = if fov and fov > 1 and fov < 179 then frame.HalfHeight / math.tan(math.rad(fov) * 0.5) else nil
+        -- Sphere vs. padded frustum planes. Recompute only when the lens or viewport changes.
+        local f = frame.Focal
+        if f and f > 0 then
+            local sx, sy = (frame.HalfWidth + 8) / f, (frame.HalfHeight + 8) / f
+            frame.SlopeX, frame.SlopeY = sx, sy
+            frame.PlaneX, frame.PlaneY = math.sqrt(1 + sx * sx), math.sqrt(1 + sy * sy)
+        end
     end
     local focal = frame.Focal
     frame.Ready = focal ~= nil and focal == focal and focal > 0 and focal < 1e5 and frame.HalfWidth >= 1 and frame.HalfHeight >= 1
@@ -993,15 +1008,7 @@ local function ProjectVec(vec, wx, wy, wz)
     return ProjectFast(wx, wy, wz)
 end
 
--- Dense geometry projection (zero Vector3 allocations, matches VisualEngine math)
-local function ProjectSmooth(wx, wy, wz, minDepth)
-    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
-    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
-    if depth < (minDepth or 0.1) then return nil end
-    local scale = frame.Focal / depth
-    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale,
-           frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
-end
+local ProjectSmooth = ProjectFast
 
 -- Lazy-growing Drawing pools with sub-pixel float precision & O(delta) hiding
 local MAX_LINES = 600
@@ -1121,12 +1128,18 @@ do
     local NEAR_PLANE = 0.2
 
     Highlight = function(pose, color, anyDistance)
-    if not bHighlightFill and not bHighlightOutline then return end
+    if (not bHighlightFill or usedTriangles >= MAX_TRIANGLES) and (not bHighlightOutline or usedLines >= MAX_LINES) then return end
     local px, py, pz = frame.PX, frame.PY, frame.PZ
     local lx, ly, lz = frame.LX, frame.LY, frame.LZ
     local ox, oy, oz = pose.CX - px, pose.CY - py, pose.CZ - pz
     if not anyDistance and ox * ox + oy * oy + oz * oz > highlightDistanceSq then return end
-    if ox * lx + oy * ly + oz * lz < -pose.Radius then return end
+    local depthCenter, radius = ox * lx + oy * ly + oz * lz, pose.Radius
+    if depthCenter < -radius then return end
+    -- Keep intersecting boxes for the original near-plane clipping and hull pass.
+    local sideCenter = ox * frame.RX + oy * frame.RY + oz * frame.RZ
+    if math.abs(sideCenter) > depthCenter * frame.SlopeX + radius * frame.PlaneX then return end
+    local riseCenter = ox * frame.UX + oy * frame.UY + oz * frame.UZ
+    if math.abs(riseCenter) > depthCenter * frame.SlopeY + radius * frame.PlaneY then return end
 
     local points = 0
     local allOnScreen = true
@@ -1253,7 +1266,7 @@ do
     count -= 1
     if count < 3 then return end
 
-    if bHighlightFill then
+    if bHighlightFill and usedTriangles < MAX_TRIANGLES then
         local first = hull[1]
         local fx, fy = screenX[first], screenY[first]
         for i = 2, count - 1 do
@@ -1261,7 +1274,7 @@ do
             DrawTriangle(fx, fy, screenX[b], screenY[b], screenX[c], screenY[c], color)
         end
     end
-    if bHighlightOutline then
+    if bHighlightOutline and usedLines < MAX_LINES then
         for i = 1, count do
             local a, b = hull[i], hull[i % count + 1]
             DrawLine(screenX[a], screenY[a], screenX[b], screenY[b], color)
@@ -1975,7 +1988,7 @@ local function RefreshWorld(now)
 end
 
 -- Bear traps and Cure zombies (render-rate smooth bones, flat arrays, zero per-frame allocations)
-local RenderMapEntities
+local RenderMapEntities, HasMapEntities
 do
     local traps, zombies = {}, {}
     local trapList, zombieList = {}, {}
@@ -2137,6 +2150,10 @@ do
             end
         end
     end)
+
+    HasMapEntities = function()
+        return (bTrapESP and #trapList > 0) or (bZombieESP and #zombieList > 0)
+    end
 
     RenderMapEntities = function()
         if bTrapESP and #trapList > 0 then
@@ -2302,20 +2319,30 @@ do
         grip3 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = 0.85, ZIndex = 13})
         title = Create("Text", {Size = style.TextSize, Outline = true, Center = false, Color = style.TextColor, Text = "Info HUD", ZIndex = 13})
         rows, vals, barsBg, barsFill, dividers, arrowLines = {}, {}, {}, {}, {}, {}
-        for i = 1, style.MaxLines do
+        parts = {background, border, bar, headerLine, grip1, grip2, grip3, title}
+    end
+
+    local function GrowRows(count, gaps)
+        for i = #rows + 1, count do
             rows[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
             vals[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
             barsBg[i] = Create("Square", {Filled = true, Color = style.BarBg, Transparency = 0.95, Rounding = 3, ZIndex = 12})
             barsFill[i] = Create("Square", {Filled = true, Color = style.Done, Transparency = 1, Rounding = 3, ZIndex = 13})
+        end
+        for i = #dividers + 1, math.min(gaps, style.MaxLines) do
             dividers[i] = Create("Square", {Filled = true, Color = style.Divider, Transparency = 0.9, ZIndex = 12})
         end
-        for i = 1, 24 do
+    end
+
+    local MAX_ARROWS = 24
+    local function GetArrow(i)
+        if not arrowLines[i] then
             arrowLines[i] = {
                 Left = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
                 Right = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
             }
         end
-        parts = {background, border, bar, headerLine, grip1, grip2, grip3, title}
+        return arrowLines[i]
     end
 
     local function Show(entry, visible)
@@ -2370,13 +2397,19 @@ do
     end
 
     local function RefreshLines(now)
-        local addresses = {}
-        for address in pairs(trackers.Generators.Entries) do addresses[#addresses + 1] = address end
-        table.sort(addresses)
+        -- Membership changes replace the entries table. Progress updates only mutate its values.
+        local entries = trackers.Generators.Entries
+        if entries ~= hud.GenEntries then
+            local sorted = {}
+            for address in pairs(entries) do sorted[#sorted + 1] = address end
+            table.sort(sorted)
+            hud.GenEntries, hud.GenAddresses = entries, sorted
+        end
+        local addresses = hud.GenAddresses
         local doneCount = 0
-        local genLines = {}
+        local out = {}
         for idx = 1, #addresses do
-            local entry = trackers.Generators.Entries[addresses[idx]]
+            local entry = entries[addresses[idx]]
             local state = entry.State
             if state == "Done" then doneCount += 1 end
             local color = if state == "Done" then style.Done elseif state == "Falling" then style.Failing elseif state == "Rising" then style.Working else style.Idle
@@ -2388,7 +2421,7 @@ do
                 etaText = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
             end
             local valStr = if etaText then (etaText .. " " .. pctText) else pctText
-            genLines[#genLines + 1] = {
+            out[idx + 1] = {
                 Text = "G" .. tostring(idx),
                 Value = valStr,
                 ValWidth = TextWidth(valStr),
@@ -2402,8 +2435,7 @@ do
             }
         end
         local genHdrVal = string.format("%d / %d", doneCount, #addresses)
-        local out = {{Text = "Generators", Value = genHdrVal, ValWidth = TextWidth(genHdrVal), Color = style.Heading, ValueColor = style.Muted}}
-        for i = 1, #genLines do out[#out + 1] = genLines[i] end
+        out[1] = {Text = "Generators", Value = genHdrVal, ValWidth = TextWidth(genHdrVal), Color = style.Heading, ValueColor = style.Muted}
         if #addresses == 0 then out[#out + 1] = {Text = "No generators found", Color = style.Muted} end
         out[#out + 1] = {Gap = true}
         local giftCount = world.GiftCount or 0
@@ -2415,14 +2447,8 @@ do
             Color = style.TextColor,
             ValueColor = if giftCount > 0 then giftColor else style.Done,
         }
-        local vaultText, vaultColor
-        if not vault.Ready then
-            vaultText, vaultColor = "Not scanned", style.Muted
-        elseif vault.Enabled then
-            vaultText, vaultColor = "ON", style.Done
-        else
-            vaultText, vaultColor = "OFF", style.Muted
-        end
+        local vaultText = vault.Status()
+        local vaultColor = if vaultText == "ON" then style.Done else style.Muted
         out[#out + 1] = {
             Text = "Always vault",
             Value = vaultText,
@@ -2466,7 +2492,11 @@ do
 
     local function HandleMouse()
         local down = ismouse1pressed() == true
-        if not down and not hud.WasDown and not hud.Drag then return end
+        -- Only a new click or a drag needs cursor coordinates.
+        if not hud.Drag then
+            if not down then hud.WasDown = false; return end
+            if hud.WasDown then return end
+        end
         local mouse = hud.Mouse
         if not mouse then
             mouse = LocalPlayer:GetMouse()
@@ -2529,16 +2559,17 @@ do
         if not visible then
             if not hud.Visible then return end
             hud.Visible = false
+            hud.GenEntries, hud.GenAddresses = nil, nil
             hud.Drag = nil
             if hud.Created then
                 for i = 1, #parts do Show(parts[i], false) end
-                for i = 1, style.MaxLines do
+                for i = 1, #rows do
                     Show(rows[i], false)
                     Show(vals[i], false)
                     Show(barsBg[i], false)
                     Show(barsFill[i], false)
-                    Show(dividers[i], false)
                 end
+                for i = 1, #dividers do Show(dividers[i], false) end
                 for i = 1, #arrowLines do
                     Show(arrowLines[i].Left, false)
                     Show(arrowLines[i].Right, false)
@@ -2561,6 +2592,7 @@ do
             if linesList[i].Gap then gaps += 1 else lineCount += 1 end
         end
         lineCount = math.min(lineCount, style.MaxLines)
+        GrowRows(lineCount, gaps)
         local height = style.TitleHeight + 8 + lineCount * style.LineHeight + gaps * 10 + style.Padding
         hud.Height = height
         local hx, hy, hw = hud.X, hud.Y, hud.Width
@@ -2614,9 +2646,9 @@ do
                         arrowsW = count * 8 + 4
                         local startX = hx + hw - style.Padding - vw - arrowsW + 2
                         for k = 1, count do
-                            if arrowUsed < #arrowLines then
+                            if arrowUsed < MAX_ARROWS then
                                 arrowUsed += 1
-                                local al = arrowLines[arrowUsed]
+                                local al = GetArrow(arrowUsed)
                                 local ax, ay = startX + (k - 1) * 8, y + 6
                                 Place(al.Left, "From", ax, ay + 4)
                                 Place(al.Left, "To", ax + 3, ay)
@@ -2631,9 +2663,9 @@ do
                     elseif line.State == "Falling" then
                         arrowsW = 12
                         local ax, ay = hx + hw - style.Padding - vw - arrowsW + 2, y + 6
-                        if arrowUsed < #arrowLines then
+                        if arrowUsed < MAX_ARROWS then
                             arrowUsed += 1
-                            local al = arrowLines[arrowUsed]
+                            local al = GetArrow(arrowUsed)
                             Place(al.Left, "From", ax, ay)
                             Place(al.Left, "To", ax + 3, ay + 4)
                             Set(al.Left, "Color", style.Failing)
@@ -2682,13 +2714,13 @@ do
                 y += style.LineHeight
             end
         end
-        for i = used + 1, style.MaxLines do
+        for i = used + 1, #rows do
             Show(rows[i], false)
             Show(vals[i], false)
             Show(barsBg[i], false)
             Show(barsFill[i], false)
         end
-        for i = divUsed + 1, style.MaxLines do Show(dividers[i], false) end
+        for i = divUsed + 1, #dividers do Show(dividers[i], false) end
         for i = arrowUsed + 1, #arrowLines do
             Show(arrowLines[i].Left, false)
             Show(arrowLines[i].Right, false)
@@ -2707,7 +2739,7 @@ do
     local giftMovingColor = Color3.fromRGB(255, 70, 70)
     local giftFolder
     local giftFolderCheckedAt = 0
-    local hadVisible = false
+    local lastUsed = 0
 
     local function IsGift(name)
         name = string.lower(name)
@@ -2896,17 +2928,16 @@ do
 
     RenderGifts = function(visible, now)
         if not visible then
-            if not hadVisible then return end
-            hadVisible = false
-            for i = 1, #marks do
+            if lastUsed == 0 then return end
+            for i = 1, lastUsed do
                 local entry = marks[i]
                 SetBoxVisible(entry, false)
                 SetDotVisible(entry, false)
                 SetLabelVisible(entry, false)
             end
+            lastUsed = 0
             return
         end
-        hadVisible = true
         local used = 0
         local centerX, centerY = frame.HalfWidth, frame.HalfHeight
         local radiusX, radiusY = math.max(40, centerX - 32), math.max(40, centerY - 32)
@@ -2918,8 +2949,9 @@ do
                 local ok, pos = pcall(ReadPartPos, gift.Part)
                 if ok and pos and math.abs(pos.X) < 1e6 and math.abs(pos.Y) < 1e6 and math.abs(pos.Z) < 1e6 then
                     local mx, my, mz = pos.X - gift.X, pos.Y - gift.Y, pos.Z - gift.Z
-                    if mx * mx + my * my + mz * mz > 0.0001 then
-                        if mx * mx + my * my + mz * mz > 0.005 then gift.MovingUntil = now + 0.6 end
+                    local movedSq = mx * mx + my * my + mz * mz
+                    if movedSq > 0.0001 then
+                        if movedSq > 0.005 then gift.MovingUntil = now + 0.6 end
                         gift.X, gift.Y, gift.Z = pos.X, pos.Y, pos.Z
                         gift.TopVec = Vector3.new(pos.X, pos.Y + gift.HalfH, pos.Z)
                         gift.BotVec = Vector3.new(pos.X, pos.Y - gift.HalfH, pos.Z)
@@ -2933,7 +2965,6 @@ do
                 if not entry then break end
                 used += 1
                 local dist = math.floor(math.sqrt(distSq) + 0.5)
-                isMoving = gift.Carried or now <= (gift.MovingUntil or 0)
                 local color = if isMoving then giftMovingColor else giftColor
                 if entry.Color ~= color then
                     entry.Color = color
@@ -2955,7 +2986,7 @@ do
                     local width = math.max(18, height * 0.64)
                     local left = cx - width * 0.5
                     local topY = ty
-                    if not entry.BL or math.abs(entry.BL - left) > 0.01 or math.abs(entry.BT - topY) > 0.01 or math.abs(entry.BW - width) > 0.01 or math.abs(entry.BH - height) > 0.01 then
+                    if not entry.BoxVisible or not entry.BL or math.abs(entry.BL - left) > 0.01 or math.abs(entry.BT - topY) > 0.01 or math.abs(entry.BW - width) > 0.01 or math.abs(entry.BH - height) > 0.01 then
                         entry.BL, entry.BT, entry.BW, entry.BH = left, topY, width, height
                         local right, bottomY = left + width, topY + height
                         local arm = math.clamp(math.min(width, height) * 0.26, 5, 18)
@@ -2986,7 +3017,7 @@ do
                     local len = math.sqrt(sx * sx + sy * sy)
                     local ux, uy = sx / len, sy / len
                     local tipX, tipY = edgeX + ux * 11, edgeY + uy * 11
-                    if not entry.AX or math.abs(entry.AX - tipX) > 0.02 or math.abs(entry.AY - tipY) > 0.02 then
+                    if not entry.DotVisible or not entry.AX or math.abs(entry.AX - tipX) > 0.02 or math.abs(entry.AY - tipY) > 0.02 then
                         entry.AX, entry.AY = tipX, tipY
                         local px, py = -uy, ux
                         local baseX, baseY = edgeX - ux * 6, edgeY - uy * 6
@@ -3007,12 +3038,13 @@ do
                 end
             end
         end
-        for index = used + 1, #marks do
+        for index = used + 1, lastUsed do
             local entry = marks[index]
             SetBoxVisible(entry, false)
             SetDotVisible(entry, false)
             SetLabelVisible(entry, false)
         end
+        lastUsed = used
     end
 end
 
@@ -3082,41 +3114,27 @@ do
 end
 
 -- Master render loop (early-exit when idle, O(delta) drawing hide)
-local IsGiftActive
 local hadAnyVisuals = false
 local function Render()
     local now = tick()
     world.Blind.Step(now)
 
     local scanning = vault.Scanning
-    local giftActive = not scanning and (if IsGiftActive then IsGiftActive() else bGiftESP)
+    local giftActive = not scanning and bGiftESP and world.GiftCount > 0
     local hudActive = not scanning and bInfoHud
     local daggerActive = not scanning and (bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and world.KillerType == "Veil"))
     local etaActive = not scanning and bGenRepairEta and world.HasRisingGen
-    local mapEntActive = not scanning and (bTrapESP or bZombieESP)
-    local any3D = not scanning and (bPalletESP or bWindowESP or bGeneratorESP or etaActive or mapEntActive or daggerActive or giftActive)
+    local mapEntActive = not scanning and HasMapEntities()
+    local any3D = not scanning and (
+        (bPalletESP and #trackers.Pallets.List > 0)
+        or (bWindowESP and #windowList > 0)
+        or (bGeneratorESP and #trackers.Generators.List > 0)
+        or etaActive or mapEntActive or daggerActive or giftActive
+    )
 
-    if not any3D and not hudActive then
-        if not hadAnyVisuals then return end
-        hadAnyVisuals = false
-        for i = 1, prevUsedTriangles do
-            local e = triangles[i]
-            if e.Visible then e.Visible = false; e.Object.Visible = false end
-        end
-        for i = 1, prevUsedLines do
-            local e = lines[i]
-            if e.Visible then e.Visible = false; e.Object.Visible = false end
-        end
-        for i = 1, prevUsedTexts do
-            local e = texts[i]
-            if e.Visible then e.Visible = false; e.Object.Visible = false end
-        end
-        prevUsedTriangles, prevUsedLines, prevUsedTexts = 0, 0, 0
-        RenderGifts(false, now)
-        RenderInfoHud(false)
-        return
-    end
-    hadAnyVisuals = true
+    -- On the first empty frame the regular pool cleanup hides all previous drawings.
+    if not any3D and not hudActive and not hadAnyVisuals then return end
+    hadAnyVisuals = any3D or hudActive
 
     usedLines, usedTexts, usedTriangles = 0, 0, 0
     if any3D then
@@ -3163,15 +3181,18 @@ local function Render()
                         end
                     end
                     if best then
-                        local label
-                        if best.EtaEnd then
-                            local s = math.max(1, math.ceil(best.EtaEnd - now))
-                            local etaStr = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
-                            label = string.format("Repair: %s (%s)", etaStr, best.Text ~= "" and best.Text or "?")
-                        else
-                            label = string.format("Repairing (%s)", best.Text ~= "" and best.Text or "?")
+                        local seconds = best.EtaEnd and math.max(1, math.ceil(best.EtaEnd - now))
+                        if not best.TimerLabel or best.TimerSeconds ~= seconds or best.TimerText ~= best.Text then
+                            local progress = best.Text ~= "" and best.Text or "?"
+                            if seconds then
+                                local etaStr = if seconds >= 60 then string.format("%dm%02ds", math.floor(seconds / 60), seconds % 60) else (tostring(seconds) .. "s")
+                                best.TimerLabel = string.format("Repair: %s (%s)", etaStr, progress)
+                            else
+                                best.TimerLabel = string.format("Repairing (%s)", progress)
+                            end
+                            best.TimerSeconds, best.TimerText = seconds, best.Text
                         end
-                        DrawText(frame.HalfWidth, frame.HalfHeight + 55, label, repairingColor)
+                        DrawText(frame.HalfWidth, frame.HalfHeight + 55, best.TimerLabel, repairingColor)
                     end
                 end
             end
@@ -3851,6 +3872,14 @@ if UI and UI.AddTab then
     end
     LoadConfig()
 
+    -- AddTab runs every frame. Reuse the four RGBA arrays until a picker changes.
+    local function SetRGBA(rgba, color)
+        rgba[1], rgba[2], rgba[3], rgba[4] = color.R, color.G, color.B, 1
+        return rgba
+    end
+    local genRGBA, doneRGBA = SetRGBA({}, generatorColor), SetRGBA({}, completedColor)
+    local startRGBA, endRGBA = SetRGBA({}, daggerColor), SetRGBA({}, daggerEndColor)
+
     local enumToVK = {}
     do
         local okE, kc = pcall(function() return Enum.KeyCode end)
@@ -3895,7 +3924,7 @@ if UI and UI.AddTab then
     end
 
     PollVaultKey = function()
-        if not isrbxactive() then
+        if (savedKeys.vault == 0 and savedKeys.gift == 0) or not isrbxactive() then
             vaultKeyWasDown, giftKeyWasDown = false, false
             return
         end
@@ -3938,10 +3967,6 @@ if UI and UI.AddTab then
         return false
     end
 
-    IsGiftActive = function()
-        return bGiftESP
-    end
-
     -- Pre-allocated static callbacks (never recreated inside UI.AddTab)
     local function cbAutoCrouch(v) bAutoCrouch = v == true; configDirty = true end
     local function cbBlind(v) world.Blind.Enabled = v == true; configDirty = true end
@@ -3968,9 +3993,16 @@ if UI and UI.AddTab then
 
     local function cbGenESP(v) bGeneratorESP = v == true; configDirty = true end
     local function cbGenColors(c1, _, c2)
-        if c1 then generatorColor = c1 end
-        if c2 then completedColor = c2 end
-        configDirty = true
+        if c1 and c1 ~= generatorColor then
+            generatorColor = c1
+            SetRGBA(genRGBA, c1)
+            configDirty = true
+        end
+        if c2 and c2 ~= completedColor then
+            completedColor = c2
+            SetRGBA(doneRGBA, c2)
+            configDirty = true
+        end
     end
     local function cbKicked(v) bKickedColor = v == true; configDirty = true end
     local function cbKickedColor(c) if c then regressingColor = c; configDirty = true end end
@@ -3988,11 +4020,37 @@ if UI and UI.AddTab then
     local function cbDagger(v) bDaggerTrajectory = v == true; configDirty = true end
     local function cbDaggerColors(c1, _, c2)
         local changed = false
-        if c1 and c1 ~= daggerColor then daggerColor = c1; changed = true end
-        if c2 and c2 ~= daggerEndColor then daggerEndColor = c2; changed = true end
+        if c1 and c1 ~= daggerColor then
+            daggerColor = c1
+            SetRGBA(startRGBA, c1)
+            changed = true
+        end
+        if c2 and c2 ~= daggerEndColor then
+            daggerEndColor = c2
+            SetRGBA(endRGBA, c2)
+            changed = true
+        end
         if changed then RebuildDaggerGradient(); configDirty = true end
     end
 
+    -- Text labels can be cached by the binding. Keep a separate, display-only value.
+    local statusID = "vd_vault_status"
+    local lastStatus
+    local function RefreshStatus()
+        local current = vault.Status()
+        if lastStatus ~= current then
+            UI.SetValue(statusID, current)
+            lastStatus = current
+        end
+    end
+    local function RestoreStatus(value)
+        if value ~= vault.Status() then
+            lastStatus = nil
+            RefreshStatus()
+        end
+    end
+
+    -- Callbacks update the local state immediately. Reconcile external writes and rebinds at 2 Hz.
     SyncUI = function()
         local get = UI.GetValue
         if get then
@@ -4046,6 +4104,7 @@ if UI and UI.AddTab then
             local k = ToVK(giftKbWidget:GetKey())
             if k ~= savedKeys.gift then savedKeys.gift = k; configDirty = true end
         end
+        RefreshStatus()
         if configDirty then SaveConfig() end
     end
 
@@ -4072,19 +4131,8 @@ if UI and UI.AddTab then
         aimSec:ColorPicker("vd_veil_xhair_col", crosshairColor.R, crosshairColor.G, crosshairColor.B, 1, cbVeilXhairCol)
 
         local vaultSec = tab:Section("Fast vault", "Left")
-        if vault.Ready then
-            local uv = UI.GetValue("vd_vault")
-            if uv ~= nil then vault.Enabled = (uv == true) end
-        end
-        if vault.Scanning then
-            vaultSec:Text("Status: Scanning...")
-        elseif not vault.Ready then
-            vaultSec:Text("Status: Not scanned")
-        elseif vault.Enabled then
-            vaultSec:Text("Status: ON")
-        else
-            vaultSec:Text("Status: OFF")
-        end
+        vaultSec:InputText(statusID, "Status", vault.Status(), RestoreStatus)
+        RefreshStatus()
         vaultSec:Toggle("vd_vault", "Always fast vault", vault.Enabled, cbVault)
         vaultKbWidget = vaultSec:Keybind("vd_vault_kb", savedKeys.vault, "click")
         if not keysApplied.vault then keysApplied.vault = true; vaultKbWidget:SetKey(savedKeys.vault) end
@@ -4096,7 +4144,7 @@ if UI and UI.AddTab then
         -- RIGHT COLUMN
         local esp = tab:Section("ESP", "Right")
         esp:Toggle("vd_gen", "Generator ESP", bGeneratorESP, cbGenESP)
-        esp:ColorPicker2("vd_gen_col", {generatorColor.R, generatorColor.G, generatorColor.B, 1}, "vd_gen_done", {completedColor.R, completedColor.G, completedColor.B, 1}, cbGenColors)
+        esp:ColorPicker2("vd_gen_col", genRGBA, "vd_gen_done", doneRGBA, cbGenColors)
         esp:Toggle("vd_kicked", "Kicked generator color", bKickedColor, cbKicked)
         esp:ColorPicker("vd_kicked_col", regressingColor.R, regressingColor.G, regressingColor.B, 1, cbKickedColor)
         esp:Toggle("vd_pal", "Pallet ESP", bPalletESP, cbPalESP)
@@ -4115,7 +4163,7 @@ if UI and UI.AddTab then
         hudSec:Toggle("vd_hud", "Info HUD", bInfoHud, cbInfoHud)
         hudSec:Toggle("vd_gen_eta", "Generator repair timer", bGenRepairEta, cbGenEta)
         hudSec:Toggle("vd_dagger2", "Veil dagger trajectory", bDaggerTrajectory, cbDagger)
-        hudSec:ColorPicker2("vd_dagger_start", {daggerColor.R, daggerColor.G, daggerColor.B, 1}, "vd_dagger_end", {daggerEndColor.R, daggerEndColor.G, daggerEndColor.B, 1}, cbDaggerColors)
+        hudSec:ColorPicker2("vd_dagger_start", startRGBA, "vd_dagger_end", endRGBA, cbDaggerColors)
     end)
 else
     print("[MatchaVD] UI Binding unavailable, running without menu")
