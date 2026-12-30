@@ -1,67 +1,112 @@
-if game.GameId == 6739698191 then
+if game.GameId ~= 6739698191 then
+    print("Not in Violence District")
+    return
+end
 
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+local WorldToScreen = WorldToScreen
+
+local UI_TAB_NAME = "VD"
+
+-- Clean up any previous instance of this script
+if type(_G.MatchaVDUnload) == "function" then
+    pcall(_G.MatchaVDUnload, "restarted")
+end
+if UI and UI.RemoveTab then
+    pcall(UI.RemoveTab, "Violence District")
+    pcall(UI.RemoveTab, UI_TAB_NAME)
+end
+if _G.MatchaUIWindows and _G.MatchaUIWindows["AndrisMatchaVD"] then
+    pcall(function() _G.MatchaUIWindows["AndrisMatchaVD"]:destroy() end)
+end
+if _G.MatchaVDConnection then
+    pcall(_G.MatchaVDConnection.Disconnect, _G.MatchaVDConnection)
+    _G.MatchaVDConnection = nil
+end
+if _G.MatchaVDBlindRestore then
+    pcall(_G.MatchaVDBlindRestore)
+end
+for _, object in _G.MatchaVDDrawings or {} do
+    if type(object) == "table" then
+        local raw = object.Square or object.Object
+        if raw then pcall(raw.Remove, raw) end
+    else
+        pcall(object.Remove, object)
+    end
+end
+
+-- State & settings
 local generatorColor = Color3.fromRGB(157, 159, 255)
 local palletColor = Color3.fromRGB(255, 140, 0)
 local windowColor = Color3.fromRGB(204, 184, 184)
 local completedColor = Color3.fromRGB(80, 220, 100)
 local repairingColor = Color3.fromRGB(255, 220, 60)
 local regressingColor = Color3.fromRGB(255, 60, 60)
+local daggerColor = Color3.fromRGB(170, 120, 255)
+local daggerEndColor = Color3.fromRGB(255, 80, 80)
+local trapColor = Color3.fromRGB(255, 70, 70)
+local zombieColor = Color3.fromRGB(120, 255, 120)
+local giftColor = Color3.fromRGB(255, 211, 128)
+local crosshairColor = Color3.fromRGB(255, 255, 255)
+
 local textSize = 14
 local textFont = Drawing.Fonts and (Drawing.Fonts.SystemBold or Drawing.Fonts.System)
+
 local bGeneratorESP = false
 local bPalletESP = false
 local bWindowESP = false
 local bAutoSkillCheck = false
 local bDaggerTrajectory = false
-local daggerColor = Color3.fromRGB(170, 120, 255)
-local daggerEndColor = Color3.fromRGB(255, 80, 80)
+local bVeilCrosshair = true
 local bTrapESP = false
 local bZombieESP = false
 local bAutoCrouch = false
-local VD = {}
-VD.bAutoParry = false
-VD.bSkillLog = false
-VD.bSkillRandomDelay = true
-VD.bSkillFixedDelay = 0
-VD.SkillHistory = {}
-function VD.SkillLog(...)
-    if VD.bSkillLog then print("[MatchaVD][skill] " .. string.format(...)) end
-end
-VD.bShowParryRange = false
-VD.parryRangeColor = Color3.fromRGB(0, 255, 170)
-VD.parryAttackColor = Color3.fromRGB(255, 70, 70)
 local bInfoHud = false
 local bGenRepairEta = true
 local bKickedColor = true
 local bHighlightFill = true
 local bHighlightOutline = true
-local highlightDistance = 1000
-local fillOpacity = .35
-local trapColor = Color3.fromRGB(255, 70, 70)
-local zombieColor = Color3.fromRGB(120, 255, 120)
-local skillCheckAngle = 108
-local outlineThickness = 1.5
-local palletNearDistance = 150
-local progressPollInterval = .5
-local progressStateTime = 1.5
-local palletSize = Vector3.new(6.0, 7.4, 1.3)
-local generatorSize = Vector3.new(8.19, 5.24, 5.10)
-local generatorFolders = {"Gens", "Generators", "newGenerators", "new Generators", "Generator"}
-local palletFolders = {"Pallets", "pallets"}
-local windowScanInterval = 2
-local windowStableScans = 1
-local minimumWindows = 3
-local palletPollInterval = .125
-local loopInterval = 1 / 60
-local bDebugStats = false
-local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0}
-local uiWindow
 local bGiftESP = false
-local giftColor = Color3.fromRGB(255, 211, 128)
+local bGiftArrows = true
+local bSkillRandomDelay = true
+local bSkillFixedDelay = 0
+local skillHistory = {}
+local skillHistoryCount = 0
 
-local RunService = game:GetService("RunService")
-local HttpService = game:GetService("HttpService")
+local highlightDistance = 1000
+local highlightDistanceSq = highlightDistance * highlightDistance
+local fillOpacity = 0.35
+local outlineThickness = 1.5
 
+local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0, Ready = false, Scanning = false}
+
+local runId = tick()
+_G.MatchaVDRunId = runId
+local allDrawings = {}
+_G.MatchaVDDrawings = allDrawings
+local connections = {}
+
+local function Running()
+    return _G.MatchaVDRunId == runId
+end
+
+local function Valid(pointer)
+    return type(pointer) == "number" and pointer > 0x10000 and pointer < 0x7FFFFFFFFFFF
+end
+
+local function NextSlot(now, phase)
+    return (math.floor((now - phase) * 2) + 1) * 0.5 + phase
+end
+
+-- Hoisted property readers (avoids per-frame closure allocations in pcall)
+local function ReadJobId() return game.JobId end
+local function ReadPartCFrame(part) return part.CFrame end
+local function ReadPartPos(part) return part.Position end
+
+-- Compact JSON encode/decode with HttpService fast-path
 local function JsonDecode(str)
     if HttpService then
         local ok, res = pcall(HttpService.JSONDecode, HttpService, str)
@@ -70,6 +115,7 @@ local function JsonDecode(str)
     local pos = 1
     local function Skip() pos = string.match(str, "^%s*()", pos) end
     local ParseValue
+    local escMap = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
     local function ParseString()
         pos += 1
         local out = {}
@@ -79,8 +125,7 @@ local function JsonDecode(str)
             if ch == "\\" then
                 pos += 1
                 local esc = string.sub(str, pos, pos)
-                local map = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
-                out[#out + 1] = map[esc] or esc
+                out[#out + 1] = escMap[esc] or esc
                 pos += 1
             else
                 local nextPos = string.find(str, '["\\]', pos) or (#str + 1)
@@ -133,14 +178,18 @@ local function JsonDecode(str)
     return if ok then res else nil
 end
 
+local encMap = {["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t"}
 local function JsonEncode(val)
+    if HttpService then
+        local ok, res = pcall(HttpService.JSONEncode, HttpService, val)
+        if ok and type(res) == "string" then return res end
+    end
     local t = type(val)
     if t == "nil" then return "null"
     elseif t == "boolean" then return val and "true" or "false"
     elseif t == "number" then return (val == val and val ~= math.huge and val ~= -math.huge) and tostring(val) or "0"
     elseif t == "string" then
-        local esc = string.gsub(val, '[\\"\n\r\t]', {["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t"})
-        return '"' .. esc .. '"'
+        return '"' .. string.gsub(val, '[\\"\n\r\t]', encMap) .. '"'
     elseif t == "table" then
         local isArr, n = true, 0
         for k in pairs(val) do
@@ -165,246 +214,94 @@ local function JsonEncode(val)
     end
     return "null"
 end
-_G.__vdJsonDecode = JsonDecode
-_G.__vdJsonEncode = JsonEncode
 
--- Built-in offsets (no external server). Verified live on version-52ce6b53b208434f.
--- Animator.ActiveAnimations moves between Roblox builds, so it is re-verified/auto-detected at runtime (see VD.VerifyAnimationOffset).
-local function FetchOffsets()
-    return {
-        Animator = {ActiveAnimations = 2368},
-        AnimationTrack = {Animation = 160, TimePosition = 192},
-        Misc = {AnimationId = 168},
-        Instance = {ChildrenStart = 112, ChildrenEnd = 8},
-        BasePart = {Primitive = 376},
-        Primitive = {Position = 212},
-        GuiObject = {Visible = 837, Rotation = 208},
-    }
-end
-local O = FetchOffsets()
+-- Offsets (only the offsets actually used at runtime)
 local visibleOffset = 0x345
-local activeAnimationsOffset = tonumber(O.Animator and O.Animator.ActiveAnimations)
-local trackAnimationOffset = tonumber(O.AnimationTrack and O.AnimationTrack.Animation)
-local trackTimePosOffset = tonumber(O.AnimationTrack and O.AnimationTrack.TimePosition) or 0xC0
-local animationIdOffset = tonumber(O.Misc and O.Misc.AnimationId)
-local childrenStartOffset = tonumber(O.Instance and O.Instance.ChildrenStart)
-local childrenEndOffset = tonumber(O.Instance and O.Instance.ChildrenEnd)
-local nameOffset = 0x68
-local primitiveOffset = tonumber(O.BasePart and O.BasePart.Primitive)
-local primitivePositionOffset = tonumber(O.Primitive and O.Primitive.Position)
+local activeAnimationsOffset = 2368
+local trackAnimationOffset = 160
+local animationIdOffset = 168
+local animVerified = false
+local VerifyAnimationOffset, ReadAnimationId
 
--- Auto-healing offsets: each offset is checked against the live game API (child counts, part positions)
--- and re-discovered by scanning memory when a Roblox update shifts it. Results are cached per Roblox version.
 do
-    local function ValidPtr(p) return type(p) == "number" and p > 0x10000 and p < 0x7FFFFFFFFFFF end
     local okVersion, version = pcall(getrbxversion)
     version = tostring(okVersion and version or "?")
     local cacheName = "vd_offsets_auto.json"
     local cache
-    do
-        local okRead, raw = pcall(readfile, cacheName)
-        local decoded = okRead and type(raw) == "string" and JsonDecode(raw)
-        if type(decoded) == "table" and decoded.Version == version then cache = decoded end
-    end
-    local function Save(key, value)
-        cache = cache or {Version = version}
-        cache[key] = value
-        pcall(writefile, cacheName, _G.__vdJsonEncode(cache))
-    end
-    if cache then
-        childrenStartOffset = tonumber(cache.ChildrenStart) or childrenStartOffset
-        childrenEndOffset = tonumber(cache.ChildrenEnd) or childrenEndOffset
-        primitiveOffset = tonumber(cache.Primitive) or primitiveOffset
-        primitivePositionOffset = tonumber(cache.PrimitivePosition) or primitivePositionOffset
+    local okRead, raw = pcall(readfile, cacheName)
+    local decoded = okRead and type(raw) == "string" and JsonDecode(raw)
+    if type(decoded) == "table" and decoded.Version == version then
+        cache = decoded
         activeAnimationsOffset = tonumber(cache.ActiveAnimations) or activeAnimationsOffset
     end
-    _G.__vdSaveOffset = Save
-
-    local function ChildCountAt(instance, startOffset, endOffset)
-        local container = memory_read("uintptr_t", instance.Address + startOffset)
-        if not ValidPtr(container) then return nil end
-        local first, last = memory_read("uintptr_t", container), memory_read("uintptr_t", container + endOffset)
-        if not ValidPtr(first) or not ValidPtr(last) or last < first then return nil end
-        return (last - first) / 16
+    local function SaveOffset(key, value)
+        cache = cache or {Version = version}
+        cache[key] = value
+        pcall(writefile, cacheName, JsonEncode(cache))
     end
 
-    local okLocal, localPlayer = pcall(function() return game:GetService("Players").LocalPlayer end)
-    local character = okLocal and localPlayer and localPlayer.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    if character and root then
-        local playersService = game:GetService("Players")
-        local wanted, wantedPlayers = #character:GetChildren(), #playersService:GetChildren()
-        if not (childrenStartOffset and childrenEndOffset and ChildCountAt(character, childrenStartOffset, childrenEndOffset) == wanted) then
-            local found = false
-            for start = 0, 0x200, 8 do
-                for finish = 8, 0x20, 8 do
-                    if ChildCountAt(character, start, finish) == wanted and ChildCountAt(playersService, start, finish) == wantedPlayers then
-                        childrenStartOffset, childrenEndOffset, found = start, finish, true
-                        Save("ChildrenStart", start); Save("ChildrenEnd", finish)
-                        print(string.format("[MatchaVD] Instance.ChildrenStart auto-detected: 0x%X (end +0x%X)", start, finish))
-                        break
-                    end
-                end
-                if found then break end
-            end
-            if not found then print("[MatchaVD] could not auto-detect Instance.Children offsets") end
-        end
-        local function PositionMatches(primitiveOff, positionOff)
-            local prim = memory_read("uintptr_t", root.Address + primitiveOff)
-            if not ValidPtr(prim) then return false end
-            local pos = root.Position
-            local x, y, z = memory_read("float", prim + positionOff), memory_read("float", prim + positionOff + 4), memory_read("float", prim + positionOff + 8)
-            return x ~= nil and y ~= nil and z ~= nil and math.abs(x - pos.X) < .5 and math.abs(y - pos.Y) < .5 and math.abs(z - pos.Z) < .5
-        end
-        if not (primitiveOffset and primitivePositionOffset and PositionMatches(primitiveOffset, primitivePositionOffset)) then
-            local found = false
-            for primOff = 0, 0x300, 8 do
-                if ValidPtr(memory_read("uintptr_t", root.Address + primOff)) then
-                    for posOff = 0, 0x400, 4 do
-                        if PositionMatches(primOff, posOff) then
-                            primitiveOffset, primitivePositionOffset, found = primOff, posOff, true
-                            Save("Primitive", primOff); Save("PrimitivePosition", posOff)
-                            print(string.format("[MatchaVD] BasePart.Primitive auto-detected: 0x%X, Primitive.Position 0x%X", primOff, posOff))
-                            break
-                        end
-                    end
-                end
-                if found then break end
-            end
-            if not found then print("[MatchaVD] could not auto-detect Primitive offsets") end
-        end
+    local function ReadStdString(address)
+        local size = memory_read("uintptr_t", address + 0x10)
+        local capacity = memory_read("uintptr_t", address + 0x18)
+        if not size or not capacity or size <= 0 or size > 256 or capacity < size then return "" end
+        local text = if capacity >= 16 then memory_read("uintptr_t", address) else address
+        local raw = if Valid(text) then memory_read("string", text) else nil
+        return if type(raw) == "string" then string.sub(raw, 1, size) else ""
     end
-end
-local memoryReady = childrenStartOffset and childrenEndOffset and nameOffset and primitiveOffset and primitivePositionOffset and true or false
 
-local Players = game:GetService("Players")
-VD.attackAnimations = {
-    ["129626174716003"] = {Name = "Slasher"},
-    ["135002183282873"] = {Name = "Cure"},
-    ["125430111937587"] = {Name = "Abysswalker"},
-    ["104540716539347"] = {Name = "Killer special"},
-    ["93902163029544"] = {Name = "Killer"},
-    ["83333467665074"] = {Name = "Butcher"},
-    ["105374834496520"] = {Name = "Masked bat"},
-    ["115244153053858"] = {Name = "Masked knife"},
-    ["117042998468241"] = {Name = "Stalker"},
-    ["108286715411226"] = {Name = "Stalker lunge"},
-    ["84926129581106"] = {Name = "Veil"},
-    ["113255068724446"] = {Name = "Hidden"},
-    ["74968262036854"] = {Name = "Slash 2"},
-    ["110355011987939"] = {Name = "Slash 3"},
-    ["139369275981139"] = {Name = "Slash 4"},
-    ["132817836308238"] = {Name = "Slash 5"},
-    ["129784271201071"] = {Name = "Heavy 1"},
-    ["133963973694098"] = {Name = "Heavy 2"},
-    ["111920872708571"] = {Name = "Attack 10"},
-    ["78432063483146"] = {Name = "Attack 11"},
-    ["118907603246885"] = {Name = "Attack 12"},
-    ["138720291317243"] = {Name = "Attack 13"},
-    ["130593238885843"] = {Name = "Attack 15"},
-    ["122812055447896"] = {Name = "Attack 16"},
-    ["78935059863801"] = {Name = "Attack 17"},
-    ["121216847022485"] = {Name = "Attack 19"},
-}
-VD.ignoreAnimations = {
-    ["74532620598483"] = true, ["96199016084581"] = true, ["87833180786200"] = true,
-    ["4764828935"] = true, ["4611813021"] = true, ["4639817538"] = true,
-    ["6786106507"] = true, ["180435571"] = true, ["7479225627"] = true,
-    ["7261701036"] = true, ["9377853166"] = true, ["9377852354"] = true,
-    ["9377851344"] = true, ["6789165310"] = true, ["6789231619"] = true,
-}
-VD.learnedAttacks = {}
-do
-    local ok, raw = pcall(readfile, "vd_learned_attacks.json")
-    local decoded = ok and type(raw) == "string" and JsonDecode(raw)
-    if type(decoded) == "table" then
-        for id, name in decoded do
-            if type(id) == "string" and type(name) == "string" and not VD.ignoreAnimations[id] then
-                VD.learnedAttacks[id] = name
-                if not VD.attackAnimations[id] then VD.attackAnimations[id] = {Name = name} end
+    local animIdCache = {}
+
+    local function ValidAnimationChain(animator, offset)
+        local head = memory_read("uintptr_t", animator + offset)
+        local count = memory_read("uintptr_t", animator + offset + 8)
+        if not Valid(head) or type(count) ~= "number" or count < 1 or count > 64 then return false end
+        local node = memory_read("uintptr_t", head)
+        if not Valid(node) or node == head then return false end
+        local track = memory_read("uintptr_t", node + 0x10)
+        if not Valid(track) then return false end
+        local animation = memory_read("uintptr_t", track + trackAnimationOffset)
+        if not Valid(animation) then return false end
+        return string.find(ReadStdString(animation + animationIdOffset), "rbxassetid", 1, true) ~= nil
+    end
+
+    VerifyAnimationOffset = function(animator)
+        if animVerified then return end
+        if activeAnimationsOffset and ValidAnimationChain(animator, activeAnimationsOffset) then
+            animVerified = true
+            return
+        end
+        for offset = 0, 0x1000, 8 do
+            if ValidAnimationChain(animator, offset) then
+                activeAnimationsOffset = offset
+                animVerified = true
+                SaveOffset("ActiveAnimations", offset)
+                return
             end
         end
     end
-end
-function VD.LearnAttack(id, killerType)
-    if not id or id == "" or VD.attackAnimations[id] or VD.ignoreAnimations[id] then return end
-    local label = tostring(killerType or "Killer") .. " (auto)"
-    VD.attackAnimations[id] = {Name = label}
-    VD.learnedAttacks[id] = label
-    pcall(writefile, "vd_learned_attacks.json", _G.__vdJsonEncode(VD.learnedAttacks))
-    print(string.format("[MatchaVD][parry] auto-learned attack: %s (%s)", id, label))
-end
-VD.attackDefaults = {Windup = 0, Linger = .8, Height = 7}
-VD.parrySafety = .1
-VD.localRadius = 1.5
-VD.localHalfHeight = 2.5
-VD.parryCooldown = 1
-VD.parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = .3, ViewAngle = 150, KeyOn = false, WasDown = false}
-function VD.parryTuning.Key()
-    local key = uiWindow and uiWindow:get("vd_parry_kb")
-    return if key and key ~= 0 then key else nil
-end
-function VD.parryTuning.Poll()
-    local tuning = VD.parryTuning
-    local key = tuning.Key()
-    if key == nil then tuning.Down = false return end
-    local down = false
-    if uiWindow then
-        local ok, held = pcall(uiWindow.keyHeld, uiWindow, "vd_parry_kb")
-        down = ok and held == true
+
+    ReadAnimationId = function(animation)
+        local id = animIdCache[animation]
+        if id then return id end
+        id = string.match(ReadStdString(animation + animationIdOffset), "%d+") or ""
+        if id ~= "" then animIdCache[animation] = id end
+        return id
     end
-    if not down and type(key) == "number" then down = iskeypressed(key) == true end
-    tuning.Down = down
-    if down and not tuning.WasDown then tuning.KeyOn = not tuning.KeyOn end
-    tuning.WasDown = down
-end
-function VD.parryTuning.Active()
-    local tuning = VD.parryTuning
-    if tuning.Key() == nil then return true end
-    if tuning.Hold then return tuning.Down == true end
-    return tuning.KeyOn
-end
-function VD.PingSeconds()
-    local ok, value = pcall(GetPingValue)
-    return ok and (tonumber(value) or 0) / 1000 or 0
 end
 
-if type(_G.MatchaVDUnload) == "function" then
-    pcall(_G.MatchaVDUnload, "restarted")
-end
-if _G.MatchaUIWindows and _G.MatchaUIWindows["AndrisMatchaVD"] then
-    pcall(function() _G.MatchaUIWindows["AndrisMatchaVD"]:destroy() end)
-end
-
-local runId = tick()
-_G.MatchaVDRunId = runId
-if _G.MatchaVDConnection then _G.MatchaVDConnection:Disconnect() end
-if _G.MatchaVDBlindRestore then _G.MatchaVDBlindRestore() end
-for _, object in _G.MatchaVDDrawings or {} do
-    if type(object) == "table" then (object.Square or object.Object):Remove() else object:Remove() end
-end
-local allDrawings = {}
-_G.MatchaVDDrawings = allDrawings
-
-local frame = {}
-local stats = {Loops = 0, LoopTime = 0, Renders = 0, RenderTime = 0, Writes = 0, Lines = 0, Next = 0, Skill = 0, Scans = 0, ScanTime = 0, ScanMax = 0}
-local windows = {}
-local windowPaths = {Parents = {}}
-
-local function Running()
-    return _G.MatchaVDRunId == runId
-end
-
-local guard = {JobId = game.JobId}
-guard.Addresses = {
-    Workspace = workspace.Address,
-    Players = Players.Address,
-    RunService = RunService.Address,
-    LocalPlayer = Players.LocalPlayer and Players.LocalPlayer.Address,
+-- Server / teleport guard
+local guard = {
+    JobId = game.JobId,
+    Addresses = {
+        Workspace = workspace.Address,
+        Players = Players.Address,
+        RunService = RunService.Address,
+        LocalPlayer = LocalPlayer and LocalPlayer.Address,
+    },
 }
 
 function guard.SameServer()
-    local ok, jobId = pcall(function() return game.JobId end)
+    local ok, jobId = pcall(ReadJobId)
     return ok and jobId == guard.JobId
 end
 
@@ -416,250 +313,173 @@ function guard.Problem()
         RunService = game:GetService("RunService"),
     }
     current.LocalPlayer = current.Players and current.Players.LocalPlayer
-    for name, start in guard.Addresses do
+    for name, start in pairs(guard.Addresses) do
         local object = current[name]
         local address = object and object.Address
-        if type(address) ~= "number" or address <= 0x10000 or address >= 0x7FFFFFFFFFFF then return name .. " can't be read" end
-        if address ~= start then return name .. " was rebuilt" end
+        if not Valid(address) then return name .. " invalid" end
+        if address ~= start then return name .. " rebuilt" end
     end
-    if not workspace.CurrentCamera then return "workspace.CurrentCamera is missing" end
+    if not workspace.CurrentCamera then return "CurrentCamera missing" end
     return nil
 end
 
+local ReleaseCrouch
 function guard.Unload(reason)
     if _G.MatchaVDRunId == runId then _G.MatchaVDRunId = nil end
     if _G.MatchaVDUnload == guard.Unload then _G.MatchaVDUnload = nil end
-    if _G.MatchaVDConnection then
-        pcall(_G.MatchaVDConnection.Disconnect, _G.MatchaVDConnection)
-        _G.MatchaVDConnection = nil
+    for i = 1, #connections do
+        pcall(connections[i].Disconnect, connections[i])
     end
-    for _, object in allDrawings do
-        if type(object) == "table" then (object.Square or object.Object):Remove() else object:Remove() end
+    table.clear(connections)
+    _G.MatchaVDConnection = nil
+    for i = 1, #allDrawings do
+        pcall(allDrawings[i].Remove, allDrawings[i])
     end
+    table.clear(allDrawings)
     _G.MatchaVDDrawings = nil
-    keyrelease(0xA2)
-    keyrelease(0x20)
-    if _G.MatchaVDBlindRestore then _G.MatchaVDBlindRestore() end
-    if uiWindow then uiWindow:destroy() end
+    if ReleaseCrouch then pcall(ReleaseCrouch) end
+    pcall(keyrelease, 0xA2)
+    pcall(keyrelease, 0x20)
+    if _G.MatchaVDBlindRestore then pcall(_G.MatchaVDBlindRestore) end
+    if UI and UI.RemoveTab then pcall(UI.RemoveTab, UI_TAB_NAME) end
     print("[MatchaVD] unloaded: " .. tostring(reason))
 end
 _G.MatchaVDUnload = guard.Unload
 
-local function Valid(pointer)
-    return pointer ~= nil and pointer > 0x10000 and pointer < 0x7FFFFFFFFFFF
+local function SpawnLoop(name, fn)
+    task.spawn(function()
+        while Running() do
+            local ok, err = pcall(fn)
+            if not ok and Running() then
+                print("[MatchaVD] " .. name .. " error: " .. tostring(err))
+                task.wait(1)
+            elseif ok then
+                return
+            end
+        end
+    end)
 end
 
-local function NextSlot(now, phase)
-    return (math.floor((now - phase) / .5) + 1) * .5 + phase
-end
-
-local scheduler = {Jobs = {}, Budget = .002, Tick = 1 / 60, Rotation = 0}
-
-local function Sleep(seconds)
-    local job = scheduler.Current
-    if job and coroutine.running() == job.Thread then
-        job.WakeAt = tick() + (seconds or 0)
-        coroutine.yield()
-    else
-        task.wait(seconds)
-    end
-end
-
-local function Yield()
-    Sleep(0)
-end
-
-local function AddJob(name, critical, fn)
-    local job = {Name = name, Critical = critical, Fn = fn, WakeAt = 0}
-    job.Thread = coroutine.create(fn)
-    table.insert(scheduler.Jobs, if critical then 1 else #scheduler.Jobs + 1, job)
-end
-
-local function ResumeJob(job, now)
-    scheduler.Current = job
-    job.WakeAt = math.huge
-    local ok, err = coroutine.resume(job.Thread)
-    scheduler.Current = nil
-    if not ok then
-        print("[MatchaVD] " .. job.Name .. " failed, restarting in 1 s: " .. tostring(err))
-        job.Thread, job.WakeAt = coroutine.create(job.Fn), now + 1
-    elseif coroutine.status(job.Thread) == "dead" then
-        job.Done = true
-    end
-end
-
+-- Guard watchdog (4 Hz)
 task.spawn(function()
-    local nextServiceCheck, failures = 0, 0
+    local failures = 0
     while Running() do
         if not guard.SameServer() then
-            guard.Unload("teleport detected (JobId changed)")
+            guard.Unload("teleport detected")
             return
         end
-        if tick() >= nextServiceCheck then
-            nextServiceCheck = tick() + .25
-            local ok, problem = pcall(guard.Problem)
-            if not ok then problem = "service check failed: " .. tostring(problem) end
-            if problem then
-                failures += 1
-                if failures >= 2 then
-                    guard.Unload(problem)
-                    return
-                end
-            else
-                failures = 0
+        local ok, problem = pcall(guard.Problem)
+        if not ok then problem = tostring(problem) end
+        if problem then
+            failures += 1
+            if failures >= 2 then
+                guard.Unload(problem)
+                return
             end
+        else
+            failures = 0
         end
-        local started = os.clock()
-        local now = tick() + scheduler.Tick / 2
-        local jobs = scheduler.Jobs
-        local count = #jobs
-        scheduler.Rotation += 1
-        for _, job in jobs do
-            if job.Critical and not job.Done and now >= job.WakeAt then ResumeJob(job, now) end
-        end
-        for i = 1, count do
-            local job = jobs[(i + scheduler.Rotation) % count + 1]
-            if not job.Critical and not job.Done and now >= job.WakeAt then
-                if os.clock() - started > scheduler.Budget then break end
-                ResumeJob(job, now)
-            end
-        end
-        task.wait(scheduler.Tick)
+        task.wait(0.25)
     end
 end)
 
-local blockReads = false
-do
-    local ok, result = pcall(memory_read, "buffer", workspace.Address, 16)
-    if ok and type(result) == "string" then result = buffer.fromstring(result) end
-    if ok and type(result) == "buffer" and buffer.len(result) >= 16 then
-        local low, high = buffer.readu32(result, 0), buffer.readu32(result, 4)
-        blockReads = low + high * 4294967296 == memory_read("uintptr_t", workspace.Address)
-    end
-end
+-- Shared world & camera frame state
+local frame = {Ready = false, Width = 0, Height = 0, HalfWidth = 0, HalfHeight = 0}
+local world = {
+    NextRefresh = 0,
+    NextKillerType = 0,
+    KillerType = "",
+    GiftCount = 0,
+    HasRisingGen = false,
+    VeilAim = {
+        Enabled = false,
+        Fov = 30,
+        Speed = 1,
+        XSize = 7,
+        XColor = Color3.fromRGB(255, 60, 60),
+    },
+}
 
-local function ReadBlock(address, size)
-    if not blockReads then return nil end
-    local result = memory_read("buffer", address, size)
-    if type(result) == "string" then result = buffer.fromstring(result) end
-    return if type(result) == "buffer" and buffer.len(result) >= size then result else nil
-end
-
-local function BlockU64(block, offset)
-    return buffer.readu32(block, offset) + buffer.readu32(block, offset + 4) * 4294967296
-end
-
-local parry = {History = {}, LastParry = 0, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
-    ["100014992013740"] = {Name = "Abysswalker lunge", Duration = 1.1, Range = 30},
-}, SeenIds = {}}
-local world ={NextRefresh = 0, NextKillerType = 0, KillerType = "", VeilAim = {Enabled = false, Fov = 30, Speed = 1, XSize = 7, XColor = Color3.fromRGB(255, 60, 60)}}
-
-local function ReadStdString(address)
-    local size = memory_read("uintptr_t", address + 0x10)
-    local capacity = memory_read("uintptr_t", address + 0x18)
-    if not size or not capacity or size <= 0 or size > 256 or capacity < size then return "" end
-    local text = if capacity >= 16 then memory_read("uintptr_t", address) else address
-    local raw = if Valid(text) then memory_read("string", text) else nil
-    return if type(raw) == "string" then string.sub(raw, 1, size) else ""
-end
-
-local function MemoryChildren(address)
-    local list = memory_read("uintptr_t", address + childrenStartOffset)
-    if not Valid(list) then return nil end
-    local first = memory_read("uintptr_t", list)
-    local last = memory_read("uintptr_t", list + childrenEndOffset)
-    if not Valid(first) or not last or last < first or last - first > 0x10 * 10000 then return nil end
-    local result = {}
-    local block = last > first and ReadBlock(first, last - first)
-    if block then
-        for offset = 0, last - first - 0x10, 0x10 do
-            local child = BlockU64(block, offset)
-            if Valid(child) then result[#result + 1] = child end
-        end
-        return result
-    end
-    for entry = first, last - 0x10, 0x10 do
-        local child = memory_read("uintptr_t", entry)
-        if Valid(child) then result[#result + 1] = child end
-    end
-    return result
-end
-
-local function MemoryName(address)
-    local pointer = memory_read("uintptr_t", address + nameOffset)
-    return if Valid(pointer) then ReadStdString(pointer) else ""
-end
-
-if memoryReady then
-    local samples = workspace:GetChildren()
-    local function NameOffsetWorks(offset)
-        if #samples == 0 then return false end
-        for i = 1, math.min(#samples, 5) do
-            local pointer = memory_read("uintptr_t", samples[i].Address + offset)
-            if not Valid(pointer) or ReadStdString(pointer) ~= samples[i].Name then return false end
-        end
-        return true
-    end
-    if not NameOffsetWorks(nameOffset) then
-        print(string.format("[MatchaVD] Instance.Name offset 0x%X is wrong, memory scans off (update nameOffset)", nameOffset))
-        memoryReady = false
-    end
-end
-
-local function MemoryChildNames(address)
-    local names = {}
-    for _, child in MemoryChildren(address) or {} do
-        names[MemoryName(child)] = child
-    end
-    return names
-end
-
-local function MemoryPosition(partAddress)
-    local primitive = memory_read("uintptr_t", partAddress + primitiveOffset)
-    if not Valid(primitive) then return nil end
-    local base = primitive + primitivePositionOffset
-    local x, y, z
-    local block = ReadBlock(base, 12)
-    if block then
-        x, y, z = buffer.readf32(block, 0), buffer.readf32(block, 4), buffer.readf32(block, 8)
-    else
-        x, y, z = memory_read("float", base), memory_read("float", base + 4), memory_read("float", base + 8)
-    end
-    if not x or not y or not z or x ~= x or y ~= y or z ~= z or math.abs(x) > 1e6 or math.abs(y) > 1e6 or math.abs(z) > 1e6 then return nil end
-    return Vector3.new(x, y, z)
+local function TeamName(player)
+    local team = player and player.Team
+    return team and team.Name
 end
 
 local function ReadAttribute(instance, name)
     return instance and instance:GetAttribute(name)
 end
 
+-- Pose precomputation (all scalars + corner Vector3s cached to avoid per-frame allocations)
 local function Finish(pose)
-    local half = pose.Size / 2
-    local right, up, look = pose.Right * half.X, pose.Up * half.Y, pose.Look * half.Z
+    local size = pose.Size
+    local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+    local r, u, l = pose.Right, pose.Up, pose.Look
+    local rx, ry, rz = r.X, r.Y, r.Z
+    local ux, uy, uz = u.X, u.Y, u.Z
+    local lx, ly, lz = l.X, l.Y, l.Z
+    local cx, cy, cz = pose.Position.X, pose.Position.Y, pose.Position.Z
+    local rhx, rhy, rhz = rx * hx, ry * hx, rz * hx
+    local uhx, uhy, uhz = ux * hy, uy * hy, uz * hy
+    local lhx, lhy, lhz = lx * hz, ly * hz, lz * hz
     local corners = table.create(24)
+    local cornerVecs = table.create(8)
     for corner = 0, 7 do
-        local point = pose.Position
-            + right * (if corner % 2 == 0 then 1 else -1)
-            + up * (if math.floor(corner / 2) % 2 == 0 then 1 else -1)
-            + look * (if corner >= 4 then 1 else -1)
-        corners[corner * 3 + 1], corners[corner * 3 + 2], corners[corner * 3 + 3] = point.X, point.Y, point.Z
+        local sr = if corner % 2 == 0 then 1 else -1
+        local su = if math.floor(corner * 0.5) % 2 == 0 then 1 else -1
+        local sl = if corner >= 4 then 1 else -1
+        local wx = cx + rhx * sr + uhx * su + lhx * sl
+        local wy = cy + rhy * sr + uhy * su + lhy * sl
+        local wz = cz + rhz * sr + uhz * su + lhz * sl
+        local base = corner * 3
+        corners[base + 1], corners[base + 2], corners[base + 3] = wx, wy, wz
+        cornerVecs[corner + 1] = Vector3.new(wx, wy, wz)
     end
     pose.Corners = corners
-    pose.CX, pose.CY, pose.CZ = pose.Position.X, pose.Position.Y, pose.Position.Z
+    pose.CornerVecs = cornerVecs
+    pose.CenterVec = pose.Position
+    pose.CX, pose.CY, pose.CZ = cx, cy, cz
+    pose.RX, pose.RY, pose.RZ = rx, ry, rz
+    pose.UX, pose.UY, pose.UZ = ux, uy, uz
+    pose.LX, pose.LY, pose.LZ = lx, ly, lz
+    pose.HX, pose.HY, pose.HZ = hx, hy, hz
+    pose.Radius = math.sqrt(hx * hx + hy * hy + hz * hz)
     return pose
 end
 
 local function PartPose(part, fixedSize)
     if not part then return nil end
-    local cframe = part.CFrame
+    local cf = part.CFrame
     local size = fixedSize or part.Size
-    if not cframe or not size or size.X <= 0 or size.Y <= 0 or size.Z <= 0 then return nil end
-    return Finish({Position = cframe.Position, Size = size, Right = cframe.RightVector, Up = cframe.UpVector, Look = cframe.LookVector})
+    if not cf or not size or size.X <= 0 or size.Y <= 0 or size.Z <= 0 then return nil end
+    return Finish({Position = cf.Position, Size = size, Right = cf.RightVector, Up = cf.UpVector, Look = cf.LookVector})
 end
 
-local function ReadGenerator(generator)
+-- Trackers: Generators, Pallets, Windows (scoped in do..end to save top-level registers)
+local trackers, windowList, GeneratorColor, StepTrackersAndWindows, ResetAllMapTrackers
+do
+    local palletNearDistSq = 150 * 150
+    local progressPollInterval = 0.5
+    local progressStateTime = 1.5
+    local palletSize = Vector3.new(6.0, 7.4, 1.3)
+    local generatorSize = Vector3.new(8.19, 5.24, 5.10)
+    local generatorFolders = {"Gens", "Generators", "newGenerators", "new Generators", "Generator"}
+    local palletFolders = {"Pallets", "pallets"}
+    local windowScanInterval = 2
+    local windowStableScans = 1
+    local minimumWindows = 3
+    local palletPollInterval = 0.125
+
+    local function ReadGenerator(generator)
     local pose = PartPose(generator:FindFirstChild("GeneratorBody"), generatorSize)
-    return pose and {Pose = pose, Model = generator, Text = "", NextPoll = tick() + math.random() * progressPollInterval, RisingUntil = 0, FallingUntil = 0}
+    return pose and {
+        Pose = pose,
+        Model = generator,
+        Text = "",
+        Pct = 0,
+        NextPoll = tick() + math.random() * progressPollInterval,
+        RisingUntil = 0,
+        FallingUntil = 0,
+    }
 end
 
 local function ReadPallet(pallet)
@@ -669,25 +489,39 @@ local function ReadPallet(pallet)
     local brokenPart = broken and broken:FindFirstChild("Pallet_Broken")
     local pose = part and brokenPart and PartPose(part, palletSize)
     if not pose then return nil end
-    return {Part = part, BrokenPart = brokenPart, IntactPose = pose, Pose = pose, Hitbox = PartPose(pallet:FindFirstChild("hitbox")), Dropped = false, Pending = 0, NextPoll = 0}
+    return {
+        Part = part,
+        BrokenPart = brokenPart,
+        IntactPose = pose,
+        Pose = pose,
+        Dropped = false,
+        Pending = 0,
+        NextPoll = 0,
+    }
 end
 
-local trackers = {
-    Generators = {Names = generatorFolders, Child = "Generator", Read = ReadGenerator, Entries = {}, Extra = "Tiles"},
-    Pallets = {Names = palletFolders, Child = "Newpallet", Read = ReadPallet, Entries = {}},
-}
+    trackers = {
+        Generators = {Names = generatorFolders, Child = "Generator", Read = ReadGenerator, Entries = {}, List = {}, Extra = "Tiles"},
+        Pallets = {Names = palletFolders, Child = "Newpallet", Read = ReadPallet, Entries = {}, List = {}},
+    }
+    local windows = {}
+    windowList = {}
+    local windowPaths = {Parents = {}}
+    local windowFolderAddr = nil
 
 local function ResetTracker(tracker)
     tracker.Folder, tracker.Parent, tracker.Name, tracker.Address = nil, nil, nil, nil
-    tracker.Entries, tracker.Complete, tracker.NextSearch = {}, false, 0
+    tracker.Entries, tracker.List, tracker.Complete, tracker.NextSearch = {}, {}, false, 0
 end
 
 local function FindFolder(map, tracker)
     local resources = map:FindFirstChild("resources")
-    for _, parent in {map, resources} do
-        for _, name in tracker.Names do
-            Yield()
+    local parents = if resources then {map, resources} else {map}
+    for p = 1, #parents do
+        local parent = parents[p]
+        for n = 1, #tracker.Names do
             if not Running() then return end
+            local name = tracker.Names[n]
             local found = parent:FindFirstChild(name)
             if found and found:FindFirstChild(tracker.Child) then
                 tracker.Folder, tracker.Parent, tracker.Name, tracker.Address, tracker.Map = found, parent, name, found.Address, map
@@ -699,35 +533,38 @@ end
 
 local function ReadEntries(tracker)
     local complete = true
-    local found = {}
+    local found, list = {}, {}
     local children = tracker.Folder:GetChildren()
     local tiles = tracker.Extra and tracker.Map and tracker.Map:FindFirstChild(tracker.Extra)
     if tiles then
-        for _, tile in tiles:GetChildren() do
-            Yield()
-            for _, child in tile:GetChildren() do
-                if child.Name == tracker.Child then children[#children + 1] = child end
+        local tileKids = tiles:GetChildren()
+        for t = 1, #tileKids do
+            local sub = tileKids[t]:GetChildren()
+            for s = 1, #sub do
+                if sub[s].Name == tracker.Child then children[#children + 1] = sub[s] end
             end
         end
     end
     local main = tracker.Extra and tracker.Map and tracker.Map:FindFirstChild("main")
     if main and main ~= tracker.Folder then
-        Yield()
-        for _, child in main:GetChildren() do
-            if child.Name == tracker.Child then children[#children + 1] = child end
+        local sub = main:GetChildren()
+        for s = 1, #sub do
+            if sub[s].Name == tracker.Child then children[#children + 1] = sub[s] end
         end
     end
-    for index, child in children do
-        if index % 16 == 0 then Yield() end
+    for index = 1, #children do
+        if index % 32 == 0 then task.wait() end
+        local child = children[index]
         local address = child.Address
         local entry = tracker.Entries[address] or tracker.Read(child)
         if entry then
             found[address] = entry
+            list[#list + 1] = entry
         else
             complete = false
         end
     end
-    tracker.Entries, tracker.Complete = found, complete
+    tracker.Entries, tracker.List, tracker.Complete = found, list, complete
 end
 
 local function UpdateTracker(tracker, map, now)
@@ -735,16 +572,16 @@ local function UpdateTracker(tracker, map, now)
         if map and now >= tracker.NextSearch then
             FindFolder(map, tracker)
             if tracker.Folder then
-                tracker.Entries = {}
+                tracker.Entries, tracker.List = {}, {}
                 ReadEntries(tracker)
-                tracker.NextCheck = tick() + 5
+                tracker.NextCheck = tick() + 1.5
             else
-                tracker.NextSearch = tick() + 2
+                tracker.NextSearch = tick() + 1.5
             end
         end
     elseif now >= tracker.NextCheck then
-        tracker.NextCheck = now + (if tracker.Complete then 10 else 5)
-        local current = tracker.Parent:FindFirstChild(tracker.Name)
+        tracker.NextCheck = now + 1.5
+        local current = tracker.Parent and tracker.Parent:FindFirstChild(tracker.Name)
         if not current or current.Address ~= tracker.Address then
             ResetTracker(tracker)
         elseif not tracker.Complete then
@@ -753,14 +590,9 @@ local function UpdateTracker(tracker, map, now)
     end
 end
 
-local function IsNear(pose)
-    local dx, dy, dz = pose.CX - frame.PX, pose.CY - frame.PY, pose.CZ - frame.PZ
-    return dx * dx + dy * dy + dz * dz < palletNearDistance * palletNearDistance
-end
-
-local function CountNearbySurvivors(pose)
-    if not pose then return 1 end
-    local count = 0
+local survX, survY, survZ = {}, {}, {}
+local function CollectSurvivors()
+    local n = 0
     for _, plr in Players:GetPlayers() do
         local tm = plr.Team
         if tm and tm.Name == "Survivors" then
@@ -768,18 +600,18 @@ local function CountNearbySurvivors(pose)
             local rt = ch and ch:FindFirstChild("HumanoidRootPart")
             local p = rt and rt.Position
             if p then
-                local dx, dy, dz = p.X - pose.CX, p.Y - pose.CY, p.Z - pose.CZ
-                if dx * dx + dy * dy + dz * dz <= 81 then
-                    count += 1
-                end
+                n += 1
+                survX[n], survY[n], survZ[n] = p.X, p.Y, p.Z
             end
         end
     end
-    return math.clamp(count, 1, 3)
+    return n
 end
 
 local function UpdateGenerators(now)
-    for _, entry in trackers.Generators.Entries do
+    local survCount = nil
+    local anyRising = false
+    for _, entry in pairs(trackers.Generators.Entries) do
         if not entry.Completed and now >= entry.NextPoll then
             entry.NextPoll = now + progressPollInterval
             local progress = tonumber(ReadAttribute(entry.Model, "RepairProgress"))
@@ -791,13 +623,12 @@ local function UpdateGenerators(now)
                 local dt = entry.LastPollAt and (now - entry.LastPollAt) or 0
                 entry.LastPollAt = now
                 local last = entry.Progress
-                if last and progress > last + .01 then
+                if last and progress > last + 0.01 then
                     entry.RisingUntil = now + progressStateTime
                     local samples = entry.Samples or {}
                     local delta = progress - last
-                    if dt > .1 and delta > 2.2 then
-                        -- Great skill check burst: shift prior samples up so burst doesn't inflate rate
-                        for _, s in samples do s.Progress += delta end
+                    if dt > 0.1 and delta > 2.2 then
+                        for i = 1, #samples do samples[i].Progress += delta end
                     end
                     samples[#samples + 1] = {Time = now, Progress = progress}
                     while #samples > 14 or (#samples > 2 and now - samples[1].Time > 7.5) do
@@ -807,27 +638,38 @@ local function UpdateGenerators(now)
                     if #samples >= 2 then
                         local span = samples[#samples].Time - samples[1].Time
                         local gained = samples[#samples].Progress - samples[1].Progress
-                        if span >= 1 and gained > .2 then
+                        if span >= 1 and gained > 0.2 then
                             entry.RepairRate = gained / span
                         end
                     end
-                elseif last and progress < last - .01 then
+                elseif last and progress < last - 0.01 then
                     entry.FallingUntil = now + progressStateTime
                     entry.RepairRate, entry.EtaEnd, entry.Samples = nil, nil, nil
                 end
                 entry.Progress = progress
-                entry.Text = string.format("%d%%", math.floor(progress))
+                local pct = math.floor(progress)
+                if entry.Pct ~= pct or entry.Text == "" then
+                    entry.Pct = pct
+                    entry.Text = tostring(pct) .. "%"
+                end
                 if progress >= 100 then
-                    entry.Completed, entry.Text, entry.State, entry.Repairers, entry.Eta, entry.EtaEnd, entry.Samples = true, "100%", "Done", 0, nil, nil, nil
+                    entry.Completed, entry.Pct, entry.Text, entry.State, entry.Repairers, entry.Eta, entry.EtaEnd, entry.Samples = true, 100, "100%", "Done", 0, nil, nil, nil
                 elseif now < entry.FallingUntil then
                     entry.State = "Falling"
                     entry.Repairers, entry.Eta, entry.EtaEnd = 0, nil, nil
                 elseif now < entry.RisingUntil then
                     entry.State = "Rising"
-                    entry.Repairers = CountNearbySurvivors(entry.Pose)
-                    if entry.RepairRate and entry.RepairRate > .05 then
+                    if not survCount then survCount = CollectSurvivors() end
+                    local c = 0
+                    local px, py, pz = entry.Pose.CX, entry.Pose.CY, entry.Pose.CZ
+                    for i = 1, survCount do
+                        local dx, dy, dz = survX[i] - px, survY[i] - py, survZ[i] - pz
+                        if dx * dx + dy * dy + dz * dz <= 81 then c += 1 end
+                    end
+                    entry.Repairers = math.clamp(c, 1, 3)
+                    if entry.RepairRate and entry.RepairRate > 0.05 then
                         local targetEnd = now + (100 - progress) / entry.RepairRate
-                        entry.EtaEnd = entry.EtaEnd and (entry.EtaEnd * .75 + targetEnd * .25) or targetEnd
+                        entry.EtaEnd = entry.EtaEnd and (entry.EtaEnd * 0.75 + targetEnd * 0.25) or targetEnd
                         entry.Eta = math.max(1, math.ceil(entry.EtaEnd - now))
                     else
                         entry.Eta, entry.EtaEnd = nil, nil
@@ -838,25 +680,30 @@ local function UpdateGenerators(now)
                 end
             end
         end
+        if not entry.Completed and entry.State == "Rising" then anyRising = true end
     end
+    world.HasRisingGen = anyRising
 end
 
-local function GeneratorColor(entry)
-    local state = entry.State
-    if state == "Done" then return completedColor end
-    if state == "Falling" and bKickedColor then return regressingColor end
-    if state == "Rising" then return repairingColor end
-    return generatorColor
-end
+    GeneratorColor = function(entry)
+        local state = entry.State
+        if state == "Done" then return completedColor end
+        if state == "Falling" and bKickedColor then return regressingColor end
+        if state == "Rising" then return repairingColor end
+        return generatorColor
+    end
 
 local function UpdatePallets(now)
     if not frame.Ready then return end
-    for _, entry in trackers.Pallets.Entries do
+    local fpx, fpy, fpz = frame.PX, frame.PY, frame.PZ
+    for _, entry in pairs(trackers.Pallets.Entries) do
         if not entry.Hidden and now >= entry.NextPoll then
-            entry.NextPoll = now + (if IsNear(entry.IntactPose) then palletPollInterval else 1)
+            local ip = entry.IntactPose
+            local dx, dy, dz = ip.CX - fpx, ip.CY - fpy, ip.CZ - fpz
+            entry.NextPoll = now + (if dx * dx + dy * dy + dz * dz < palletNearDistSq then palletPollInterval else 1)
             local transparency = entry.Part.Transparency
             local canCollide = entry.Part.CanCollide
-            if transparency == nil or transparency > .99 then
+            if transparency == nil or transparency > 0.99 then
                 entry.Hidden = true
             elseif canCollide ~= nil then
                 local dropped = not canCollide
@@ -879,45 +726,94 @@ local function UpdatePallets(now)
     end
 end
 
+local function RebuildWindowList()
+    local list = {}
+    for _, pose in pairs(windows) do list[#list + 1] = pose end
+    windowList = list
+    return #list
+end
+
+local windowFolderNames = {"Vaults", "vaults", "Windows", "windows"}
 local function ScanWindows(map)
-    local started = os.clock()
-    local descendants = map:GetDescendants()
-    local blocked = os.clock() - started
-    stats.Scans += 1
-    if blocked > stats.ScanMax then stats.ScanMax = blocked end
     local found = table.clone(windows)
-    for index, object in descendants do
-        if index % 500 == 0 then
-            Yield()
-            if not Running() then return end
+    local mapAddr = map.Address
+
+    local function AddWindowObj(object)
+        local address = object.Address
+        local pose = found[address]
+        if not pose then
+            local bottom = object:FindFirstChild("Bottom")
+            pose = bottom and PartPose(bottom)
+            if pose then
+                local names, node = {}, object.Parent
+                while node and node.Address ~= mapAddr do
+                    table.insert(names, 1, node.Name)
+                    node = node.Parent
+                end
+                windowPaths.Parents[address] = if node then names else nil
+                found[address] = pose
+            end
         end
-        if object.Name == "Window" then
-            local address = object.Address
-            local pose = windows[address]
-            if not pose then
-                local bottom = object:FindFirstChild("Bottom")
-                pose = bottom and PartPose(bottom)
-                if pose then
-                    local names, node = {}, object.Parent
-                    while node and node.Address ~= map.Address do
-                        table.insert(names, 1, node.Name)
-                        node = node.Parent
+    end
+
+    -- Fast-path: check known Vaults / Windows folders directly (< 0.5 ms, zero freeze)
+    local fastHits = 0
+    local resources = map:FindFirstChild("resources")
+    local parents = if resources then {map, resources} else {map}
+    for p = 1, #parents do
+        local parent = parents[p]
+        for n = 1, #windowFolderNames do
+            local folder = parent:FindFirstChild(windowFolderNames[n])
+            if folder then
+                windowFolderAddr = folder.Address
+                local kids = folder:GetChildren()
+                for i = 1, #kids do
+                    if kids[i].Name == "Window" then
+                        AddWindowObj(kids[i])
+                        fastHits += 1
                     end
-                    windowPaths.Parents[address] = if node then names else nil
                 end
             end
-            if pose then found[address] = pose end
+        end
+    end
+    if fastHits >= minimumWindows then
+        windows = found
+        return RebuildWindowList()
+    end
+
+    -- Fallback: non-blocking container-only traversal (skips Part/MeshPart/Union leaves)
+    local queue = {map}
+    local qIdx, visited = 1, 0
+    while qIdx <= #queue and qIdx <= 12000 do
+        local node = queue[qIdx]
+        qIdx += 1
+        visited += 1
+        if visited % 80 == 0 then
+            task.wait()
+            if not Running() then return 0 end
+        end
+        local kids = node:GetChildren()
+        for i = 1, #kids do
+            local child = kids[i]
+            local cls = child.ClassName
+            if cls == "Model" or cls == "Folder" then
+                if child.Name == "Window" then
+                    AddWindowObj(child)
+                else
+                    queue[#queue + 1] = child
+                end
+            end
         end
     end
     windows = found
-    local count = 0
-    for _ in found do count += 1 end
-    return count
+    return RebuildWindowList()
 end
 
 local function SaveWindowPaths()
     local unique, paths = {}, {}
-    for address in windows do
+    local count = 0
+    for address in pairs(windows) do
+        count += 1
         local names = windowPaths.Parents[address]
         if not names then return end
         local key = table.concat(names, "/")
@@ -926,38 +822,41 @@ local function SaveWindowPaths()
             paths[#paths + 1] = names
         end
     end
-    local count = 0
-    for _ in windows do count += 1 end
     windowPaths.Saved = {Paths = paths, Count = count}
 end
 
 local function RestoreWindows(map)
     local saved = windowPaths.Saved
     if not saved then return false end
-    local children = {}
-    local function Children(node)
-        local address = node.Address
-        local list = children[address]
+    local childrenCache = {}
+    local function GetKids(node)
+        local addr = node.Address
+        local list = childrenCache[addr]
         if not list then
             list = node:GetChildren()
-            children[address] = list
+            childrenCache[addr] = list
         end
         return list
     end
     local found, parents = {}, {}
-    for _, names in saved.Paths do
+    for p = 1, #saved.Paths do
+        local names = saved.Paths[p]
         local nodes = {map}
-        for _, name in names do
+        for n = 1, #names do
+            local name = names[n]
             local nextNodes = {}
-            for _, node in nodes do
-                for _, child in Children(node) do
-                    if child.Name == name then nextNodes[#nextNodes + 1] = child end
+            for i = 1, #nodes do
+                local kids = GetKids(nodes[i])
+                for k = 1, #kids do
+                    if kids[k].Name == name then nextNodes[#nextNodes + 1] = kids[k] end
                 end
             end
             nodes = nextNodes
         end
-        for _, node in nodes do
-            for _, child in Children(node) do
+        for i = 1, #nodes do
+            local kids = GetKids(nodes[i])
+            for k = 1, #kids do
+                local child = kids[k]
                 if child.Name == "Window" then
                     local address = child.Address
                     if not found[address] then
@@ -971,76 +870,169 @@ local function RestoreWindows(map)
                 end
             end
         end
-        Yield()
+        task.wait()
         if not Running() then return false end
     end
     local count = 0
-    for _ in found do count += 1 end
+    for _ in pairs(found) do count += 1 end
     if count ~= saved.Count then return false end
     windows = found
     windowPaths.Parents = parents
+    RebuildWindowList()
     return true
 end
 
+    local nextWindowScan, nextVaultCheck = 0, 0
+    local windowCount, stableScans = -1, 0
+    local restorePending = false
+    local generatorFolder = nil
+
+    local function RestartWindows(now)
+        windows, windowList, windowFolderAddr = {}, {}, nil
+        nextWindowScan, windowCount, stableScans = now + 0.5, -1, 0
+        windowPaths.Parents = {}
+        restorePending = windowPaths.Saved ~= nil
+    end
+
+    ResetAllMapTrackers = function(now, resetGensAndPallets)
+        RestartWindows(now)
+        if resetGensAndPallets then
+            for _, tracker in pairs(trackers) do ResetTracker(tracker) end
+        end
+    end
+
+    StepTrackersAndWindows = function(map, now)
+        if bGeneratorESP or bInfoHud or bGenRepairEta then
+            UpdateTracker(trackers.Generators, map, now)
+            UpdateGenerators(tick())
+            if trackers.Generators.Address ~= generatorFolder then
+                generatorFolder = trackers.Generators.Address
+                RestartWindows(tick())
+            end
+        end
+        if bPalletESP then
+            UpdateTracker(trackers.Pallets, map, now)
+            UpdatePallets(tick())
+        end
+        if bWindowESP then
+            if windowFolderAddr and tick() >= nextVaultCheck then
+                nextVaultCheck = tick() + 1.5
+                local vf = map:FindFirstChild("Vaults") or (map:FindFirstChild("resources") and map.resources:FindFirstChild("Vaults"))
+                if not vf or vf.Address ~= windowFolderAddr then
+                    RestartWindows(tick())
+                end
+            end
+            if restorePending then
+                restorePending = false
+                if RestoreWindows(map) then
+                    stableScans = windowStableScans
+                else
+                    windows, windowList, windowPaths.Parents = {}, {}, {}
+                end
+            end
+            if stableScans < windowStableScans and tick() >= nextWindowScan then
+                local count = ScanWindows(map)
+                if count and count >= minimumWindows and (windowFolderAddr ~= nil or count == windowCount) then
+                    stableScans = windowStableScans
+                    if not windowFolderAddr then SaveWindowPaths() end
+                else
+                    stableScans = 0
+                end
+                windowCount = count or windowCount
+                nextWindowScan = tick() + windowScanInterval
+            end
+        end
+    end
+end
+
+-- Camera projection cache (every-frame FOV sync + VisualEngine WorldToScreen fast-path)
 local function UpdateCamera(now)
     local camera = workspace.CurrentCamera
     if not camera then
         frame.Ready = false
         return
     end
-    local cframe = camera.CFrame
-    local position, look, right, up = cframe.Position, cframe.LookVector, cframe.RightVector, cframe.UpVector
-    local px, py, pz = position.X, position.Y, position.Z
-    if px ~= px or py ~= py or pz ~= pz or math.abs(px) > 1e6 or math.abs(py) > 1e6 or math.abs(pz) > 1e6 or math.abs(look.Magnitude - 1) > .01 then
+    local cf = camera.CFrame
+    local pos, look, right, up = cf.Position, cf.LookVector, cf.RightVector, cf.UpVector
+    local px, py, pz = pos.X, pos.Y, pos.Z
+    if px ~= px or py ~= py or pz ~= pz or math.abs(px) > 1e6 or math.abs(py) > 1e6 or math.abs(pz) > 1e6 or math.abs(look.Magnitude - 1) > 0.01 then
         frame.Ready = false
         return
     end
-    frame.PX, frame.PY, frame.PZ = position.X, position.Y, position.Z
+    frame.PX, frame.PY, frame.PZ = px, py, pz
     frame.LX, frame.LY, frame.LZ = look.X, look.Y, look.Z
     frame.RX, frame.RY, frame.RZ = right.X, right.Y, right.Z
     frame.UX, frame.UY, frame.UZ = up.X, up.Y, up.Z
     if not frame.NextLens or now >= frame.NextLens then
-        frame.NextLens = now + .25
+        frame.NextLens = now + 0.2
         local viewport = camera.ViewportSize
-        frame.HalfWidth, frame.HalfHeight = viewport.X / 2, viewport.Y / 2
+        frame.Width, frame.Height = viewport.X, viewport.Y
+        frame.HalfWidth, frame.HalfHeight = viewport.X * 0.5, viewport.Y * 0.5
     end
-    if not frame.NextFov or now >= frame.NextFov then
-        frame.NextFov = now + .05
-        local fov = camera.FieldOfView
-        frame.Focal = if fov and fov > 1 and fov < 179 then frame.HalfHeight / math.tan(math.rad(fov) / 2) else nil
+    local fov = camera.FieldOfView
+    if fov ~= frame.LastFov or frame.HalfHeight ~= frame.LastHalfH then
+        frame.LastFov, frame.LastHalfH = fov, frame.HalfHeight
+        frame.Focal = if fov and fov > 1 and fov < 179 then frame.HalfHeight / math.tan(math.rad(fov) * 0.5) else nil
     end
     local focal = frame.Focal
     frame.Ready = focal ~= nil and focal == focal and focal > 0 and focal < 1e5 and frame.HalfWidth >= 1 and frame.HalfHeight >= 1
 end
 
-local lines = {}
-local usedLines, wantedLines = 0, 0
+local function ProjectFast(wx, wy, wz, minDepth)
+    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
+    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
+    if depth < (minDepth or 0.1) then return nil end
+    local scale = frame.Focal / depth
+    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale,
+           frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
+end
 
-local function GrowLines()
-    for _ = 1, 20 do
-        if #lines >= wantedLines then return end
+local function ProjectVec(vec, wx, wy, wz)
+    local sp, vis = WorldToScreen(vec)
+    if vis then return sp.X, sp.Y end
+    return ProjectFast(wx, wy, wz)
+end
+
+local function ProjectSmooth(wx, wy, wz, minDepth)
+    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
+    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
+    if depth < (minDepth or 0.1) then return nil end
+    local sp, vis = WorldToScreen(Vector3.new(wx, wy, wz))
+    if vis then return sp.X, sp.Y end
+    local scale = frame.Focal / depth
+    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale,
+           frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
+end
+
+-- Lazy-growing Drawing pools with sub-pixel float precision & O(delta) hiding
+local MAX_LINES = 600
+local MAX_TRIANGLES = 250
+local MAX_TEXTS = 64
+
+local lines, texts, triangles = {}, {}, {}
+local usedLines, usedTexts, usedTriangles = 0, 0, 0
+local prevUsedLines, prevUsedTexts, prevUsedTriangles = 0, 0, 0
+
+local function DrawLine(x1, y1, x2, y2, color)
+    usedLines += 1
+    local entry = lines[usedLines]
+    if not entry then
+        if usedLines > MAX_LINES then usedLines = MAX_LINES; return end
         local object = Drawing.new("Line")
         object.Thickness = outlineThickness
         object.Transparency = 1
         object.Visible = false
         allDrawings[#allDrawings + 1] = object
-        lines[#lines + 1] = {Object = object, Visible = false}
+        entry = {Object = object, Visible = false}
+        lines[usedLines] = entry
     end
-end
-
-local function DrawLine(x1, y1, x2, y2, color)
-    usedLines += 1
-    local entry = lines[usedLines]
-    if not entry then return end
-    if entry.X1 ~= x1 or entry.Y1 ~= y1 then
+    if not entry.X1 or math.abs(entry.X1 - x1) > 0.005 or math.abs(entry.Y1 - y1) > 0.005 then
         entry.X1, entry.Y1 = x1, y1
         entry.Object.From = Vector2.new(x1, y1)
-        stats.Writes += 1
     end
-    if entry.X2 ~= x2 or entry.Y2 ~= y2 then
+    if not entry.X2 or math.abs(entry.X2 - x2) > 0.005 or math.abs(entry.Y2 - y2) > 0.005 then
         entry.X2, entry.Y2 = x2, y2
         entry.Object.To = Vector2.new(x2, y2)
-        stats.Writes += 1
     end
     if entry.Color ~= color then
         entry.Color = color
@@ -1052,12 +1044,11 @@ local function DrawLine(x1, y1, x2, y2, color)
     end
 end
 
-local texts = {}
-local usedTexts, wantedTexts = 0, 0
-
-local function GrowTexts()
-    for _ = 1, 2 do
-        if #texts >= wantedTexts then return end
+local function DrawText(x, y, text, color)
+    usedTexts += 1
+    local entry = texts[usedTexts]
+    if not entry then
+        if usedTexts > MAX_TEXTS then usedTexts = MAX_TEXTS; return end
         local object = Drawing.new("Text")
         if textFont then object.Font = textFont end
         object.Size = textSize
@@ -1065,18 +1056,12 @@ local function GrowTexts()
         object.Outline = true
         object.Visible = false
         allDrawings[#allDrawings + 1] = object
-        texts[#texts + 1] = {Object = object, Visible = false}
+        entry = {Object = object, Visible = false}
+        texts[usedTexts] = entry
     end
-end
-
-local function DrawText(x, y, text, color)
-    usedTexts += 1
-    local entry = texts[usedTexts]
-    if not entry then return end
-    if entry.X ~= x or entry.Y ~= y then
+    if not entry.X or math.abs(entry.X - x) > 0.01 or math.abs(entry.Y - y) > 0.01 then
         entry.X, entry.Y = x, y
         entry.Object.Position = Vector2.new(x, y)
-        stats.Writes += 1
     end
     if entry.Text ~= text then
         entry.Text = text
@@ -1092,34 +1077,28 @@ local function DrawText(x, y, text, color)
     end
 end
 
-local triangles = {}
-local usedTriangles, wantedTriangles = 0, 0
-
-local function GrowTriangles()
-    for _ = 1, 8 do
-        if #triangles >= wantedTriangles then return end
+local function DrawTriangle(x1, y1, x2, y2, x3, y3, color)
+    usedTriangles += 1
+    local entry = triangles[usedTriangles]
+    if not entry then
+        if usedTriangles > MAX_TRIANGLES then usedTriangles = MAX_TRIANGLES; return end
         local object = Drawing.new("Triangle")
         object.Filled = true
         object.Transparency = fillOpacity
         object.Visible = false
         allDrawings[#allDrawings + 1] = object
-        triangles[#triangles + 1] = {Object = object, Visible = false}
+        entry = {Object = object, Visible = false}
+        triangles[usedTriangles] = entry
     end
-end
-
-local function DrawTriangle(x1, y1, x2, y2, x3, y3, color)
-    usedTriangles += 1
-    local entry = triangles[usedTriangles]
-    if not entry then return end
-    if entry.X1 ~= x1 or entry.Y1 ~= y1 then
+    if not entry.X1 or math.abs(entry.X1 - x1) > 0.005 or math.abs(entry.Y1 - y1) > 0.005 then
         entry.X1, entry.Y1 = x1, y1
         entry.Object.PointA = Vector2.new(x1, y1)
     end
-    if entry.X2 ~= x2 or entry.Y2 ~= y2 then
+    if not entry.X2 or math.abs(entry.X2 - x2) > 0.005 or math.abs(entry.Y2 - y2) > 0.005 then
         entry.X2, entry.Y2 = x2, y2
         entry.Object.PointB = Vector2.new(x2, y2)
     end
-    if entry.X3 ~= x3 or entry.Y3 ~= y3 then
+    if not entry.X3 or math.abs(entry.X3 - x3) > 0.005 or math.abs(entry.Y3 - y3) > 0.005 then
         entry.X3, entry.Y3 = x3, y3
         entry.Object.PointC = Vector2.new(x3, y3)
     end
@@ -1133,116 +1112,154 @@ local function DrawTriangle(x1, y1, x2, y2, x3, y3, color)
     end
 end
 
-local function DrawLabel(pose, text, color)
-    local screen, visible = WorldToScreen(Vector3.new(pose.CX, pose.CY, pose.CZ))
-    if visible then DrawText(screen.X, screen.Y, text, color) end
-end
+-- Convex-hull 3D OBB Highlight (VisualEngine WorldToScreen fast-path + 3D near-plane edge fallback)
+local Highlight
+do
+    local screenX, screenY = table.create(16), table.create(16)
+    local order, hull = table.create(16), table.create(32)
+    local cSides, cRises, cDepths = table.create(8), table.create(8), table.create(8)
+    local cEdges = {1, 2, 3, 4, 5, 6, 7, 8, 1, 3, 2, 4, 5, 7, 6, 8, 1, 5, 2, 6, 3, 7, 4, 8}
+    local NEAR_PLANE = 0.2
 
-local screenX, screenY = table.create(12), table.create(12)
-local order, hull = table.create(12), table.create(24)
-local corner = {
-    Side = table.create(8), Rise = table.create(8), Depth = table.create(8), Near = .2,
-    Edges = {1, 2, 3, 4, 5, 6, 7, 8, 1, 3, 2, 4, 5, 7, 6, 8, 1, 5, 2, 6, 3, 7, 4, 8},
-}
-
-local function Cross(o, a, b)
-    return (screenX[a] - screenX[o]) * (screenY[b] - screenY[o]) - (screenY[a] - screenY[o]) * (screenX[b] - screenX[o])
-end
-
-local function Before(a, b)
-    return screenX[a] < screenX[b] or (screenX[a] == screenX[b] and screenY[a] < screenY[b])
-end
-
-local function Highlight(pose, color, anyDistance)
+    Highlight = function(pose, color, anyDistance)
     if not bHighlightFill and not bHighlightOutline then return end
     local px, py, pz = frame.PX, frame.PY, frame.PZ
     local lx, ly, lz = frame.LX, frame.LY, frame.LZ
-    local rx, ry, rz = frame.RX, frame.RY, frame.RZ
-    local ux, uy, uz = frame.UX, frame.UY, frame.UZ
     local ox, oy, oz = pose.CX - px, pose.CY - py, pose.CZ - pz
-    if not anyDistance and ox * ox + oy * oy + oz * oz > highlightDistance * highlightDistance then return end
+    if not anyDistance and ox * ox + oy * oy + oz * oz > highlightDistanceSq then return end
+    if ox * lx + oy * ly + oz * lz < -pose.Radius then return end
 
-    local corners = pose.Corners
-    local halfWidth, halfHeight, focal = frame.HalfWidth, frame.HalfHeight, frame.Focal
-    local sides, rises, depths, near = corner.Side, corner.Rise, corner.Depth, corner.Near
-    local points, behind = 0, false
+    local points = 0
+    local allOnScreen = true
+    local cornerVecs = pose.CornerVecs
     for i = 1, 8 do
-        local base = i * 3 - 2
-        local wx, wy, wz = corners[base], corners[base + 1], corners[base + 2]
-        local x, y, z = wx - px, wy - py, wz - pz
-        local depth = x * lx + y * ly + z * lz
-        local side, rise = x * rx + y * ry + z * rz, x * ux + y * uy + z * uz
-        sides[i], rises[i], depths[i] = side, rise, depth
-        if depth >= near then
-            points += 1
-            -- manual projection: same math as Project/ProjectFast fallback, avoids
-            -- an expensive WorldToScreen call per corner per object per frame
-            local scale = focal / depth
-            screenX[points], screenY[points] = halfWidth + side * scale, halfHeight - rise * scale
+        local sp, vis = WorldToScreen(cornerVecs[i])
+        if vis then
+            screenX[i], screenY[i] = sp.X, sp.Y
         else
-            behind = true
+            allOnScreen = false
+            break
         end
     end
-    if points == 0 then return end
-    if behind then
-        local size = pose.Size
-        local offset = Vector3.new(-ox, -oy, -oz)
-        if math.abs(offset:Dot(pose.Right)) < size.X / 2 and math.abs(offset:Dot(pose.Up)) < size.Y / 2 and math.abs(offset:Dot(pose.Look)) < size.Z / 2 then return end
-        local scale = focal / near
-        local edges = corner.Edges
-        for edge = 1, 24, 2 do
-            local a, b = edges[edge], edges[edge + 1]
-            local depthA, depthB = depths[a], depths[b]
-            if (depthA >= near) ~= (depthB >= near) then
-                local t = (near - depthA) / (depthB - depthA)
+
+    if allOnScreen then
+        points = 8
+        for i = 1, 8 do order[i] = i end
+    else
+        local rx, ry, rz = frame.RX, frame.RY, frame.RZ
+        local ux, uy, uz = frame.UX, frame.UY, frame.UZ
+        local corners = pose.Corners
+        local halfWidth, halfHeight, focal = frame.HalfWidth, frame.HalfHeight, frame.Focal
+        local behind = false
+        for i = 1, 8 do
+            local base = i * 3 - 2
+            local x, y, z = corners[base] - px, corners[base + 1] - py, corners[base + 2] - pz
+            local depth = x * lx + y * ly + z * lz
+            local side = x * rx + y * ry + z * rz
+            local rise = x * ux + y * uy + z * uz
+            cSides[i], cRises[i], cDepths[i] = side, rise, depth
+            if depth >= NEAR_PLANE then
                 points += 1
-                screenX[points] = halfWidth + (sides[a] + (sides[b] - sides[a]) * t) * scale
-                screenY[points] = halfHeight - (rises[a] + (rises[b] - rises[a]) * t) * scale
+                local scale = focal / depth
+                screenX[points] = halfWidth + side * scale
+                screenY[points] = halfHeight - rise * scale
+            else
+                behind = true
             end
         end
-    end
-    if points < 3 then return end
-    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
-    for i = 1, points do
-        local sx, sy = screenX[i], screenY[i]
-        if sx < minX then minX = sx end
-        if sx > maxX then maxX = sx end
-        if sy < minY then minY = sy end
-        if sy > maxY then maxY = sy end
-        order[i] = i
-    end
-    if maxX < 0 or maxY < 0 or minX > halfWidth * 2 or minY > halfHeight * 2 then return end
+        if points == 0 then return end
+        if behind then
+            if math.abs(ox * pose.RX + oy * pose.RY + oz * pose.RZ) < pose.HX
+                and math.abs(ox * pose.UX + oy * pose.UY + oz * pose.UZ) < pose.HY
+                and math.abs(ox * pose.LX + oy * pose.LY + oz * pose.LZ) < pose.HZ then
+                return
+            end
+            local scale = focal / NEAR_PLANE
+            for edge = 1, 24, 2 do
+                local a, b = cEdges[edge], cEdges[edge + 1]
+                local depthA, depthB = cDepths[a], cDepths[b]
+                if (depthA >= NEAR_PLANE) ~= (depthB >= NEAR_PLANE) then
+                    local t = (NEAR_PLANE - depthA) / (depthB - depthA)
+                    points += 1
+                    screenX[points] = halfWidth + (cSides[a] + (cSides[b] - cSides[a]) * t) * scale
+                    screenY[points] = halfHeight - (cRises[a] + (cRises[b] - cRises[a]) * t) * scale
+                end
+            end
+        end
+        if points < 3 then return end
 
+        local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+        for i = 1, points do
+            local sx, sy = screenX[i], screenY[i]
+            if sx < minX then minX = sx end
+            if sx > maxX then maxX = sx end
+            if sy < minY then minY = sy end
+            if sy > maxY then maxY = sy end
+            order[i] = i
+        end
+        if maxX < 0 or maxY < 0 or minX > frame.Width or minY > frame.Height then return end
+    end
+
+    -- Insertion sort by (X, Y)
     for i = 2, points do
         local value = order[i]
+        local vx, vy = screenX[value], screenY[value]
         local j = i - 1
-        while j >= 1 and Before(value, order[j]) do
-            order[j + 1] = order[j]
-            j -= 1
+        while j >= 1 do
+            local oj = order[j]
+            local oxj = screenX[oj]
+            if vx < oxj or (vx == oxj and vy < screenY[oj]) then
+                order[j + 1] = oj
+                j -= 1
+            else
+                break
+            end
         end
         order[j + 1] = value
     end
+
+    -- Monotone chain convex hull
     local count = 0
     for i = 1, points do
-        local point = order[i]
-        while count >= 2 and Cross(hull[count - 1], hull[count], point) <= 0 do count -= 1 end
+        local pt = order[i]
+        local ptx, pty = screenX[pt], screenY[pt]
+        while count >= 2 do
+            local o, a = hull[count - 1], hull[count]
+            local ox1, oy1 = screenX[o], screenY[o]
+            if (screenX[a] - ox1) * (pty - oy1) - (screenY[a] - oy1) * (ptx - ox1) <= 0 then
+                count -= 1
+            else
+                break
+            end
+        end
         count += 1
-        hull[count] = point
+        hull[count] = pt
     end
     local lower = count + 1
     for i = points - 1, 1, -1 do
-        local point = order[i]
-        while count >= lower and Cross(hull[count - 1], hull[count], point) <= 0 do count -= 1 end
+        local pt = order[i]
+        local ptx, pty = screenX[pt], screenY[pt]
+        while count >= lower do
+            local o, a = hull[count - 1], hull[count]
+            local ox1, oy1 = screenX[o], screenY[o]
+            if (screenX[a] - ox1) * (pty - oy1) - (screenY[a] - oy1) * (ptx - ox1) <= 0 then
+                count -= 1
+            else
+                break
+            end
+        end
         count += 1
-        hull[count] = point
+        hull[count] = pt
     end
     count -= 1
     if count < 3 then return end
+
     if bHighlightFill then
         local first = hull[1]
+        local fx, fy = screenX[first], screenY[first]
         for i = 2, count - 1 do
             local b, c = hull[i], hull[i + 1]
-            DrawTriangle(screenX[first], screenY[first], screenX[b], screenY[b], screenX[c], screenY[c], color)
+            DrawTriangle(fx, fy, screenX[b], screenY[b], screenX[c], screenY[c], color)
         end
     end
     if bHighlightOutline then
@@ -1251,299 +1268,148 @@ local function Highlight(pose, color, anyDistance)
             DrawLine(screenX[a], screenY[a], screenX[b], screenY[b], color)
         end
     end
-end
-
-local function Project(wx, wy, wz, minDepth)
-    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
-    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
-    if depth < (minDepth or .1) then return nil end
-    local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
-    if visible then return screen.X, screen.Y end
-    local scale = frame.Focal / depth
-    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
-end
-
--- same math as Project's fallback path, without the WorldToScreen call.
--- Use for dense geometry (circles, zombie bones) where per-point W2S is too expensive.
-local function ProjectFast(wx, wy, wz, minDepth)
-    local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
-    local depth = x * frame.LX + y * frame.LY + z * frame.LZ
-    if depth < (minDepth or .1) then return nil end
-    local scale = frame.Focal / depth
-    return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
-end
-
-local function TeamName(player)
-    local team = player.Team
-    return team and team.Name
-end
-
--- ActiveAnimations shifts between Roblox builds: verify it on the killer's Animator and re-discover it if needed
-VD.animVerified = false
-function VD.ValidAnimationChain(animator, offset)
-    local head = memory_read("uintptr_t", animator + offset)
-    local count = memory_read("uintptr_t", animator + offset + 8)
-    if not Valid(head) or type(count) ~= "number" or count < 1 or count > 64 then return false end
-    local node = memory_read("uintptr_t", head)
-    if not Valid(node) or node == head then return false end
-    local track = memory_read("uintptr_t", node + 0x10)
-    if not Valid(track) then return false end
-    local animation = memory_read("uintptr_t", track + trackAnimationOffset)
-    if not Valid(animation) then return false end
-    return string.find(ReadStdString(animation + animationIdOffset) or "", "rbxassetid", 1, true) ~= nil
-end
-
-function VD.VerifyAnimationOffset(animator)
-    if VD.animVerified or not trackAnimationOffset or not animationIdOffset then return end
-    if activeAnimationsOffset and VD.ValidAnimationChain(animator, activeAnimationsOffset) then
-        VD.animVerified = true
-        return
     end
-    for offset = 0, 0x1000, 8 do
-        if VD.ValidAnimationChain(animator, offset) then
-            print(string.format("[MatchaVD] Animator.ActiveAnimations auto-detected: 0x%X (was %s)", offset, activeAnimationsOffset and string.format("0x%X", activeAnimationsOffset) or "nil"))
-            activeAnimationsOffset, VD.animVerified = offset, true
-            if _G.__vdSaveOffset then _G.__vdSaveOffset("ActiveAnimations", offset) end
+end
+
+-- Auto Crouch (Abysswalker lunge detection)
+do
+    local CROUCH_ANIM_ID = "100014992013740"
+    local CROUCH_DURATION = 1.1
+    local CROUCH_RANGE_SQ = 30 * 30
+
+    local crouching = false
+    local heldKey = nil
+    local cachedKey, cachedToggle, nextKeyRead = 0xA2, false, 0
+    local killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
+    local nextRefresh = 0
+
+    local keyNames = {
+        LeftControl = 0xA2, RightControl = 0xA3, LeftShift = 0xA0, RightShift = 0xA1,
+        LeftAlt = 0xA4, RightAlt = 0xA5, Space = 0x20, Tab = 0x09, CapsLock = 0x14,
+    }
+    for c = 0x41, 0x5A do keyNames[string.char(c)] = c end
+    for c = 0, 9 do keyNames[tostring(c)] = 0x30 + c end
+
+    local function CrouchSettings(now)
+        if now >= nextKeyRead then
+            nextKeyRead = now + 1
+            local name = LocalPlayer and LocalPlayer:GetAttribute("kb_crouch")
+            if type(name) ~= "string" or name == "" then name = "LeftControl" end
+            if name == "LeftControl" and LocalPlayer and LocalPlayer:GetAttribute("RetroShoulder") ~= nil then name = "C" end
+            cachedKey = keyNames[name] or 0xA2
+            cachedToggle = LocalPlayer and LocalPlayer:GetAttribute("crouchtoggle") == true or false
+        end
+        return cachedKey, cachedToggle
+    end
+
+    local function Tap(key)
+        keypress(key)
+        task.spawn(function()
+            task.wait(0.05)
+            keyrelease(key)
+        end)
+    end
+
+    ReleaseCrouch = function()
+        if crouching then
+            local key = heldKey or 0xA2
+            if cachedToggle then Tap(key) else keyrelease(key) end
+        end
+        crouching, heldKey = false, nil
+    end
+
+    local function RefreshKillerAnimator()
+        local kChar = world.KillerCharacter
+        if not kChar then
+            killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
             return
         end
-    end
-end
-
-local function RefreshParry()
-    local player = Players.LocalPlayer
-    parry.Team = TeamName(player)
-    local character = player.Character
-    parry.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
-    parry.HasDagger = parry.LocalRoot ~= nil and (character:FindFirstChild("Parrying Dagger") ~= nil or ReadAttribute(player, "EquippedItem") == "Parrying Dagger")
-    local killer
-    local survivors = {}
-    for _, other in Players:GetPlayers() do
-        local isKiller = other ~= player and (TeamName(other) == "Killer" or (other.Character and other.Character:GetAttribute("MorphedKiller") ~= nil))
-        if isKiller then
-            local killerCharacter = other.Character
-            local humanoid = killerCharacter and killerCharacter:FindFirstChild("Humanoid")
-            local animator = humanoid and humanoid:FindFirstChild("Animator")
-            local root = killerCharacter and killerCharacter:FindFirstChild("HumanoidRootPart")
-            if animator and root then
-                killer = {
-                    Animator = animator.Address,
-                    Root = root,
-                    Type = tostring(ReadAttribute(killerCharacter, "MorphedKiller") or "Killer"),
-                }
+        local hum = kChar:FindFirstChild("Humanoid")
+        local anim = hum and hum:FindFirstChild("Animator")
+        local root = kChar:FindFirstChild("HumanoidRootPart")
+        if anim and root then
+            local addr = anim.Address
+            if addr ~= killerAnimator then
+                killerAnimator, killerTracks = addr, nil
             end
-        elseif TeamName(other) == "Survivors" then
-            local ch = other.Character
-            local hum = ch and ch:FindFirstChild("Humanoid")
-            local rt = ch and ch:FindFirstChild("HumanoidRootPart")
-            if hum and rt then survivors[#survivors + 1] = {Id = other.UserId, Hum = hum, Root = rt} end
+            killerRoot = root
+            if not animVerified then VerifyAnimationOffset(addr) end
+        else
+            killerAnimator, killerRoot, killerTracks = nil, nil, nil
         end
     end
-    parry.Survivors = survivors
-    if killer and not VD.animVerified then VD.VerifyAnimationOffset(killer.Animator) end
-    local old = parry.Killer
-    if killer and old and killer.Animator == old.Animator then
-        killer.Tracks = old.Tracks
-    else
-        parry.Attack = nil
-    end
-    parry.Killer = killer
-end
 
-local function ReadAnimationId(animation)
-    local id = parry.AnimationIds[animation]
-    if id and id ~= "" then return id end
-    id = string.match(ReadStdString(animation + animationIdOffset), "%d+") or ""
-    if id ~= "" then parry.AnimationIds[animation] = id end
-    return id
-end
-
-function VD.StartAttack(config, now)
-    local attack = parry.Attack
-    if attack and now - attack.Started < .2 and attack.Config == config then return end
-    local ping = VD.PingSeconds()
-    local windup = config.Windup or VD.attackDefaults.Windup
-    local linger = config.Linger or VD.attackDefaults.Linger
-    parry.Attack = {
-        Config = config,
-        Started = now,
-        Starts = now + windup - ping - VD.parrySafety,
-        Ends = now + windup + linger - ping - VD.parrySafety - .05,
-    }
-    if VD.bSkillLog then
-        local kp, lp = parry.KillerPosition, parry.LocalPosition
-        if not kp or not lp or (kp - lp).Magnitude <= 25 then
-            print(string.format("[MatchaVD][parry] attack detected: %s (autoParry=%s, ping %.0f ms)", tostring(config.Name), tostring(VD.bAutoParry), ping * 1000))
+    local lastCrouchTick = 0
+    local wasEnabled = false
+    connections[#connections + 1] = RunService.Heartbeat:Connect(function()
+        if not bAutoCrouch then
+            if wasEnabled then
+                wasEnabled = false
+                ReleaseCrouch()
+                killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
+            end
+            return
         end
-    end
-end
+        wasEnabled = true
+        if not Running() or not isrbxactive() then return end
+        local now = tick()
+        if now - lastCrouchTick < 1 / 30 then return end
+        lastCrouchTick = now
 
-local function ScanKillerTracks(now)
-    local killer = parry.Killer
-    local head = memory_read("uintptr_t", killer.Animator + activeAnimationsOffset)
-    local count = memory_read("uintptr_t", killer.Animator + activeAnimationsOffset + 8)
-    if not Valid(head) or not count or count > 256 then return end
-    local previous, current = killer.Tracks, {}
-    local node = memory_read("uintptr_t", head)
-    for _ = 1, count do
-        if not Valid(node) or node == head then break end
-        local track = memory_read("uintptr_t", node + 0x10)
-        if Valid(track) then
-            local timePos = memory_read("float", track + trackTimePosOffset)
-            local prevTime = previous and previous[track]
-            current[track] = timePos or 0
-            local restarted = type(prevTime) == "number" and type(timePos) == "number" and timePos == timePos and timePos < prevTime - 0.05
-            if not previous or not prevTime or restarted then
-                local animation = memory_read("uintptr_t", track + trackAnimationOffset)
-                local id = Valid(animation) and ReadAnimationId(animation)
-                local attackConfig = (VD.bAutoParry or VD.bShowParryRange) and id and VD.attackAnimations[id]
-                if not attackConfig and Valid(animation) and (VD.bAutoParry or VD.bShowParryRange) then
-                    local aName = string.lower(ReadStdString(memory_read("uintptr_t", animation + nameOffset)) or "")
-                    if aName ~= "" and aName ~= "animation" and (string.find(aName, "attack") or string.find(aName, "slash") or string.find(aName, "swing") or string.find(aName, "strike") or string.find(aName, "lunge")) then
-                        attackConfig = {Name = aName}
+        if world.LocalTeam ~= "Survivors" then
+            if crouching then ReleaseCrouch() end
+            crouchEnds = 0
+            return
+        end
+        if now >= nextRefresh then
+            nextRefresh = now + 0.5
+            RefreshKillerAnimator()
+        end
+        if killerAnimator and activeAnimationsOffset then
+            local head = memory_read("uintptr_t", killerAnimator + activeAnimationsOffset)
+            local count = memory_read("uintptr_t", killerAnimator + activeAnimationsOffset + 8)
+            if Valid(head) and count and count <= 256 then
+                local previous, current = killerTracks, {}
+                local node = memory_read("uintptr_t", head)
+                for _ = 1, count do
+                    if not Valid(node) or node == head then break end
+                    local track = memory_read("uintptr_t", node + 0x10)
+                    if Valid(track) then
+                        current[track] = true
+                        if not previous or not previous[track] then
+                            local animation = memory_read("uintptr_t", track + trackAnimationOffset)
+                            if Valid(animation) and ReadAnimationId(animation) == CROUCH_ANIM_ID then
+                                crouchEnds = now + CROUCH_DURATION
+                            end
+                        end
                     end
+                    node = memory_read("uintptr_t", node)
                 end
-                if attackConfig then
-                    VD.StartAttack(attackConfig, now)
-                elseif id and id ~= "" and not VD.ignoreAnimations[id] and not parry.CrouchAnimations[id] then
-                    parry.RecentAnims = parry.RecentAnims or {}
-                    parry.RecentAnims[#parry.RecentAnims + 1] = {Id = id, Time = now}
-                    if #parry.RecentAnims > 8 then table.remove(parry.RecentAnims, 1) end
-                end
-                if (bAutoCrouch or (VD.bSkillLog and (VD.bAutoParry or VD.bShowParryRange))) and id and id ~= "" and not parry.CrouchAnimations[id] and not VD.attackAnimations[id] and not parry.SeenIds[id] then
-                    parry.SeenIds[id] = true
-                    print("[MatchaVD] killer animation " .. tostring(id))
-                end
-                local crouch = id and parry.CrouchAnimations[id]
-                if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration} end
+                killerTracks = current
             end
         end
-        node = memory_read("uintptr_t", node)
-    end
-    killer.Tracks = current
-end
 
-function VD.PastLocalPosition(now)
-    local history = parry.History
-    local chosen = history[1]
-    for i = #history, 1, -1 do
-        if now - history[i].Time >= VD.parryTuning.PastTime then
-            chosen = history[i]
-            break
-        end
-    end
-    return chosen and chosen.Position
-end
-
-function VD.PressParry()
-    local delay = math.random(0, math.max(0, math.floor(VD.parryTuning.HumanizeMs))) / 1000
-    if delay > 0 then wait(delay) end
-    pcall(setrobloxinput, true)
-    if mouse2click then
-        mouse2click()
-    else
-        mouse2press()
-        wait(.04)
-        mouse2release()
-    end
-end
-
-function VD.CheckAttack(now)
-    local attack = parry.Attack
-    if not attack or now < attack.Starts or now - parry.LastParry < VD.parryCooldown then return end
-    local function Skip(reason)
-        if VD.bSkillLog and now - (attack.LoggedAt or 0) > .25 and attack.LastReason ~= reason then
-            attack.LoggedAt, attack.LastReason = now, reason
-            print("[MatchaVD][parry] not firing: " .. reason)
-        end
-    end
-    local killerPosition = parry.KillerPosition
-    local velocity = parry.KillerVelocity
-    if killerPosition and velocity and VD.parryTuning.Prediction > 0 then killerPosition += velocity * VD.parryTuning.Prediction end
-    local localPosition = VD.PastLocalPosition(now) or parry.LocalPosition
-    if not killerPosition or not localPosition then return Skip("no positions") end
-    local offset = localPosition - killerPosition
-    local config = attack.Config
-    local radius = if config.Length then config.Length + VD.localRadius else VD.parryTuning.Range
-    local height = config.Height or VD.attackDefaults.Height
-    if math.abs(offset.Y) > height / 2 + VD.localHalfHeight then return Skip(string.format("height diff %.1f", offset.Y)) end
-    local flat = Vector3.new(offset.X, 0, offset.Z)
-    if flat.Magnitude > radius then
-        if flat.Magnitude <= 25 then Skip(string.format("out of range %.1f > %.1f", flat.Magnitude, radius)) end
-        return
-    end
-    if VD.parryTuning.ViewAngle < 360 and flat.Magnitude > 0.5 then
-        local ok, look = pcall(function() return parry.Killer.Root.CFrame.LookVector end)
-        if ok and look then
-            local facing = Vector3.new(look.X, 0, look.Z)
-            if facing.Magnitude > 0.01 and facing.Unit:Dot(flat.Unit) < math.cos(math.rad(VD.parryTuning.ViewAngle / 2)) then return Skip("killer not facing you") end
-        end
-    end
-    if VD.bSkillLog then print(string.format("[MatchaVD][parry] PARRY! %s dist %.1f", tostring(config.Name), flat.Magnitude)) end
-    parry.Attack, parry.LastParry = nil, now
-    task.spawn(VD.PressParry)
-end
-
-local function UpdateParry(now)
-    if now >= parry.NextRefresh then
-        parry.NextRefresh = now + .25
-        RefreshParry()
-        VD.parryTuning.PastTime = math.clamp(VD.PingSeconds(), 0, .6)
-    end
-    if not parry.Killer or parry.Team ~= "Survivors" then
-        parry.Attack, parry.Crouch, parry.KillerPosition = nil, nil, nil
-        return false
-    end
-    local kPos = parry.Killer.Root.Position
-    if not kPos then
-        return false
-    end
-    parry.KillerPosition = kPos
-    local elapsed = now - (parry.LastKillerTime or 0)
-    if parry.LastKillerPosition and elapsed > 0 and elapsed < .5 then
-        local delta = (parry.KillerPosition - parry.LastKillerPosition) / elapsed
-        local flat = Vector3.new(delta.X, 0, delta.Z)
-        parry.KillerVelocity = if parry.KillerVelocity then parry.KillerVelocity:Lerp(flat, .3) else flat
-    else
-        parry.KillerVelocity = nil
-    end
-    parry.LastKillerPosition, parry.LastKillerTime = parry.KillerPosition, now
-    parry.LocalPosition = parry.LocalRoot and parry.LocalRoot.Position
-    local history = parry.History
-    if parry.LocalPosition then
-        local last = history[#history]
-        if last and now - last.Time > .5 then table.clear(history) end
-        history[#history + 1] = {Time = now, Position = parry.LocalPosition}
-        while #history > 2 and now - history[2].Time >= VD.parryTuning.PastTime do
-            table.remove(history, 1)
-        end
-    end
-    if VD.bAutoParry or bAutoCrouch or VD.bShowParryRange then ScanKillerTracks(now) else parry.Killer.Tracks = nil end
-    -- Auto-learn: if a survivor within 16 studs of the killer takes damage, any recent killer animation is an attack
-    if (VD.bAutoParry or VD.bShowParryRange) and parry.Survivors then
-        parry.Healths = parry.Healths or {}
-        local kType = parry.Killer and parry.Killer.Type
-        for _, surv in parry.Survivors do
-            local hp = surv.Hum.Health
-            local prev = parry.Healths[surv.Id]
-            parry.Healths[surv.Id] = hp
-            if prev and hp and hp < prev - 1 and parry.RecentAnims then
-                local sp = surv.Root.Position
-                if sp and (sp - kPos).Magnitude <= 16 then
-                    for _, rec in parry.RecentAnims do
-                        if now - rec.Time <= 0.9 then VD.LearnAttack(rec.Id, kType) end
-                    end
-                end
+        local shouldCrouch = false
+        if now < crouchEnds and killerRoot and world.LocalRoot then
+            local kp, lp = killerRoot.Position, world.LocalRoot.Position
+            if kp and lp then
+                local dx, dy, dz = lp.X - kp.X, lp.Y - kp.Y, lp.Z - kp.Z
+                shouldCrouch = (dx * dx + dy * dy + dz * dz) <= CROUCH_RANGE_SQ
             end
         end
-    end
-    if parry.Attack and now > parry.Attack.Ends then parry.Attack = nil end
-    if parry.Crouch and now > parry.Crouch.Ends then parry.Crouch = nil end
-    if VD.bAutoParry and parry.HasDagger and VD.parryTuning.Active() then VD.CheckAttack(now) end
-    return true
+        if shouldCrouch and not crouching then
+            local key, toggle = CrouchSettings(now)
+            heldKey = key
+            if toggle then Tap(key) else keypress(key) end
+            crouching = true
+        elseif not shouldCrouch and crouching then
+            ReleaseCrouch()
+        end
+    end)
 end
 
+-- Veil Dagger Trajectory & Aimbot
 local UpdateDaggerAim, RenderDaggerTrajectory, RebuildDaggerGradient
-
 do
     local aimAnimations = {
         ["77303734522729"] = "Hold",
@@ -1554,29 +1420,30 @@ do
         ["127622545856523"] = "Throw",
     }
     local charge = {Max = 163.5, Min = 68, PerSecond = 156, Offset = 6.3}
-    charge.At = function(now)
+    local function ChargeAt(now)
         local held = if charge.HeldSince then now - charge.HeldSince else 0
         return math.clamp(held * charge.PerSecond + charge.Offset, charge.Min, charge.Max)
     end
     local daggerGravity = 96.5
-    local daggerLag = .0375
+    local daggerLag = 0.0375
     local aimTimeout = 1
     local daggerHeight = 1.6
-    local daggerStep = .04
+    local daggerStep = 0.04
     local daggerMaxTime = 6
     local daggerMaxDrop = 80
     local groundOffset = 3
     local localRightOffset = 1.5
-    local localForwardOffset = .1
+    local localForwardOffset = 0.1
     local gradientSteps = 32
-    local hitRadius = 1.8
+    local hitRadiusSq = 1.8 * 1.8
     local legHalfHeight = 1
     local headTop = 1
     local hitSamples = 4
+
     local throwers, targets, motions = {}, {}, {}
     local ownRoot, ownIsSurvivor
     local nextRefresh = 0
-    local arcPoints = {}
+    local arcX, arcY, arcZ = table.create(160), table.create(160), table.create(160)
 
     local function LerpColor(a, b, t)
         return Color3.new(a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t)
@@ -1584,11 +1451,13 @@ do
 
     local gradient, hitGradient, missGradient = {}, {}, {}
     RebuildDaggerGradient = function()
+        local hA, hB = Color3.fromRGB(255, 120, 50), Color3.fromRGB(255, 30, 30)
+        local mA, mB = Color3.fromRGB(255, 250, 170), Color3.fromRGB(255, 215, 30)
         for i = 0, gradientSteps do
             local fraction = i / gradientSteps
             gradient[i] = LerpColor(daggerColor, daggerEndColor, fraction)
-            hitGradient[i] = LerpColor(Color3.fromRGB(255, 120, 50), Color3.fromRGB(255, 30, 30), fraction)
-            missGradient[i] = LerpColor(Color3.fromRGB(255, 250, 170), Color3.fromRGB(255, 215, 30), fraction)
+            hitGradient[i] = LerpColor(hA, hB, fraction)
+            missGradient[i] = LerpColor(mA, mB, fraction)
         end
     end
     RebuildDaggerGradient()
@@ -1603,30 +1472,29 @@ do
 
     local function Refresh()
         local states = {}
-        for _, thrower in throwers do states[thrower.Animator] = thrower.State end
+        for i = 1, #throwers do states[throwers[i].Animator] = throwers[i].State end
         local list, roots, newMotions = {}, {}, {}
-        local localPlayer = Players.LocalPlayer
-        local localTeam = TeamName(localPlayer)
-        local animator, root = AnimatorOf(localPlayer.Character)
+        local localTeam = TeamName(LocalPlayer)
+        local animator, root = AnimatorOf(LocalPlayer.Character)
         ownRoot, ownIsSurvivor = root, localTeam == "Survivors"
         if animator and localTeam == "Killer" then
             list[#list + 1] = {Animator = animator, Root = root, IsLocal = true, State = states[animator] or {}}
         end
         for _, player in Players:GetPlayers() do
-            Yield()
-            if player ~= localPlayer then
+            if player ~= LocalPlayer then
                 local team = TeamName(player)
                 if team and team ~= "Spectator" then
                     local character = player.Character
                     local otherAnimator, otherRoot = AnimatorOf(character)
                     if otherAnimator then
                         local id = otherRoot.Address
-                        local motion = motions[id] or {}
+                        local motion = motions[id] or {VX = 0, VY = 0, VZ = 0}
                         newMotions[id] = motion
                         roots[#roots + 1] = {
                             Team = team,
                             Motion = motion,
                             Root = otherRoot,
+                            RootAddr = id,
                             Head = character:FindFirstChild("Head") or otherRoot,
                             LeftLeg = character:FindFirstChild("Left Leg") or otherRoot,
                             RightLeg = character:FindFirstChild("Right Leg") or otherRoot,
@@ -1675,160 +1543,181 @@ do
         state.Tracks = current
     end
 
-    local function UpdateMotion(motion, position, now)
-        local dt = motion.LastTime and now - motion.LastTime
-        if not dt or dt > .5 then
-            motion.LastPosition, motion.LastTime, motion.Velocity = position, now, Vector3.new(0, 0, 0)
+    local function UpdateMotion(motion, px, py, pz, now)
+        local dt = motion.LastTime and (now - motion.LastTime)
+        if not dt or dt > 0.5 then
+            motion.LX, motion.LY, motion.LZ, motion.LastTime = px, py, pz, now
+            motion.VX, motion.VY, motion.VZ = 0, 0, 0
             return
         end
-        if dt < .05 then return end
-        local delta = position - motion.LastPosition
-        if delta.Magnitude > .03 then
-            motion.Velocity = motion.Velocity * .8 + (delta / dt) * .2
+        if dt < 0.05 then return end
+        local dx, dy, dz = px - motion.LX, py - motion.LY, pz - motion.LZ
+        if dx * dx + dy * dy + dz * dz > 0.0009 then
+            local invDt = 0.2 / dt
+            motion.VX = motion.VX * 0.8 + dx * invDt
+            motion.VY = motion.VY * 0.8 + dy * invDt
+            motion.VZ = motion.VZ * 0.8 + dz * invDt
         else
-            motion.Velocity = motion.Velocity * .85
+            motion.VX *= 0.85
+            motion.VY *= 0.85
+            motion.VZ *= 0.85
         end
-        motion.LastPosition, motion.LastTime = position, now
+        motion.LX, motion.LY, motion.LZ, motion.LastTime = px, py, pz, now
     end
 
-    local function DrawStraight(origin, finish, colors)
+    local function DrawStraight(ox, oy, oz, fx, fy, fz, colors)
+        local dx, dy, dz = fx - ox, fy - oy, fz - oz
         local previousX, previousY
         for i = 0, 40 do
-            local fraction = i / 40
-            local point = origin + (finish - origin) * fraction
-            local x, y = ProjectFast(point.X, point.Y, point.Z)
-            if x and previousX then DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)]) end
+            local fraction = i * 0.025
+            local x, y = ProjectSmooth(ox + dx * fraction, oy + dy * fraction, oz + dz * fraction)
+            if x and previousX then
+                DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)])
+            end
             previousX, previousY = x, y
         end
     end
 
-    local function BodyShape(target, t)
-        local head = target.HeadPosition
-        if not head then return nil end
-        local feet = target.FeetPosition
-        local velocity = target.Motion.Velocity
-        if t and velocity then
-            local shift = Vector3.new(velocity.X, 0, velocity.Z) * t
-            head += shift
-            feet += shift
-        end
-        return head, feet, target.Bottom, head.Y + headTop
+    local function PointInBody(px, py, pz, hx, hz, fx, fz, bottom, top)
+        if py < bottom or py > top then return false end
+        local dx, dz = hx - fx, hz - fz
+        local lenSq = dx * dx + dz * dz
+        local s = if lenSq > 0 then math.clamp(((px - fx) * dx + (pz - fz) * dz) / lenSq, 0, 1) else 0
+        local offX, offZ = px - (fx + dx * s), pz - (fz + dz * s)
+        return offX * offX + offZ * offZ <= hitRadiusSq
     end
 
-    local function PointInBody(point, head, feet, bottom, top)
-        if point.Y < bottom or point.Y > top then return false end
-        local ax, az = feet.X, feet.Z
-        local dx, dz = head.X - ax, head.Z - az
-        local lengthSquared = dx * dx + dz * dz
-        local s = 0
-        if lengthSquared > 0 then
-            s = math.clamp(((point.X - ax) * dx + (point.Z - az) * dz) / lengthSquared, 0, 1)
-        end
-        local offX, offZ = point.X - (ax + dx * s), point.Z - (az + dz * s)
-        return offX * offX + offZ * offZ <= hitRadius * hitRadius
-    end
-
-    local function SegmentHits(a, b, target, t)
-        local head, feet, bottom, top = BodyShape(target, t)
-        if not head then return false end
-        for i = 0, hitSamples do
-            if PointInBody(a + (b - a) * (i / hitSamples), head, feet, bottom, top) then return true end
-        end
-        return false
-    end
-
-    local function BuildArc(origin, velocity, endY)
-        local rise = velocity.Y + daggerGravity * daggerLag / 2
-        local drop = if endY then origin.Y - endY else daggerMaxDrop
+    local function BuildArc(ox, oy, oz, vx, vy, vz, endY)
+        local rise = vy + daggerGravity * daggerLag * 0.5
+        local drop = if endY then oy - endY else daggerMaxDrop
         local discriminant = rise * rise + 2 * daggerGravity * drop
         if discriminant < 0 then return nil end
         local endTime = math.min(daggerMaxTime, (rise + math.sqrt(discriminant)) / daggerGravity)
         local steps = math.max(1, math.ceil(endTime / daggerStep))
+        local halfG = daggerGravity * 0.5
         for i = 0, steps do
             local t = endTime * i / steps
-            arcPoints[i] = origin + velocity * t - Vector3.new(0, daggerGravity * t * (t - daggerLag) / 2, 0)
+            arcX[i] = ox + vx * t
+            arcY[i] = oy + vy * t - halfG * t * (t - daggerLag)
+            arcZ[i] = oz + vz * t
         end
         return steps, endTime
     end
 
-    local function ArcHits(origin, velocity, endY)
-        local steps, endTime = BuildArc(origin, velocity, endY)
+    local function ArcHits(ox, oy, oz, vx, vy, vz, endY)
+        local steps, endTime = BuildArc(ox, oy, oz, vx, vy, vz, endY)
         if not steps then return false end
+        local invSamples = 1 / hitSamples
         for i = 1, steps do
             local t = endTime * i / steps
-            for _, target in targets do
-                if SegmentHits(arcPoints[i - 1], arcPoints[i], target, t) then return true end
+            local ax, ay, az = arcX[i - 1], arcY[i - 1], arcZ[i - 1]
+            local dx, dy, dz = arcX[i] - ax, arcY[i] - ay, arcZ[i] - az
+            for j = 1, #targets do
+                local target = targets[j]
+                if target.HasPos then
+                    local m = target.Motion
+                    local sx, sz = m.VX * t, m.VZ * t
+                    local hx, hz = target.HX + sx, target.HZ + sz
+                    local fx, fz = target.FX + sx, target.FZ + sz
+                    local bottom, top = target.Bottom, target.HY + headTop
+                    for s = 0, hitSamples do
+                        local f = s * invSamples
+                        if PointInBody(ax + dx * f, ay + dy * f, az + dz * f, hx, hz, fx, fz, bottom, top) then
+                            return true
+                        end
+                    end
+                end
             end
         end
         return false
     end
 
-    world.VeilAim.ArcHeight = function(speed, distance, angle)
+    local function ArcHeight(speed, distance, angle)
         local horizontal = speed * math.cos(angle)
         if horizontal <= 1e-3 then return -math.huge, 0 end
         local t = distance / horizontal
-        return speed * math.sin(angle) * t - daggerGravity * t * (t - daggerLag) / 2, t
+        return speed * math.sin(angle) * t - daggerGravity * t * (t - daggerLag) * 0.5, t
     end
 
-    world.VeilAim.SolvePitch = function(speed, distance, rise)
+    local function SolvePitch(speed, distance, rise)
         local low, high = -1.4, 1.4
         for _ = 1, 40 do
-            local a, b = low + (high - low) / 3, high - (high - low) / 3
-            if world.VeilAim.ArcHeight(speed, distance, a) < world.VeilAim.ArcHeight(speed, distance, b) then low = a else high = b end
+            local third = (high - low) / 3
+            if ArcHeight(speed, distance, low + third) < ArcHeight(speed, distance, high - third) then
+                low += third
+            else
+                high -= third
+            end
         end
-        local peak = (low + high) / 2
-        if world.VeilAim.ArcHeight(speed, distance, peak) < rise then return nil end
+        local peak = (low + high) * 0.5
+        if ArcHeight(speed, distance, peak) < rise then return nil end
         low, high = -1.4, peak
         for _ = 1, 40 do
-            local middle = (low + high) / 2
-            if world.VeilAim.ArcHeight(speed, distance, middle) < rise then low = middle else high = middle end
+            local middle = (low + high) * 0.5
+            if ArcHeight(speed, distance, middle) < rise then low = middle else high = middle end
         end
-        local angle = (low + high) / 2
-        local _, t = world.VeilAim.ArcHeight(speed, distance, angle)
+        local angle = (low + high) * 0.5
+        local _, t = ArcHeight(speed, distance, angle)
         return angle, t
     end
 
     world.VeilAim.Solve = function(cframe, target, speed, locked)
-        local head = target.HeadPosition
-        if not head or not target.Position then return nil end
+        if not target.HasPos then return nil end
         local origin, look = cframe.Position, cframe.LookVector
-        local centre = Vector3.new(target.Position.X, (target.Bottom + head.Y + headTop) / 2, target.Position.Z)
-        local toCentre = centre - origin
-        if toCentre.Magnitude < 1 then return nil end
-        if not locked and math.deg(math.acos(math.clamp(look:Dot(toCentre.Unit), -1, 1))) > world.VeilAim.Fov then return nil end
-        local velocity = target.Motion.Velocity or Vector3.new(0, 0, 0)
-        local flatVelocity = Vector3.new(velocity.X, 0, velocity.Z)
-        local t, angle, point = 0, nil, centre
+        local cx, cy, cz = target.PX, (target.Bottom + target.HY + headTop) * 0.5, target.PZ
+        local ox, oy, oz = origin.X, origin.Y, origin.Z
+        local tcx, tcy, tcz = cx - ox, cy - oy, cz - oz
+        local mag = math.sqrt(tcx * tcx + tcy * tcy + tcz * tcz)
+        if mag < 1 then return nil end
+        if not locked then
+            local dot = (look.X * tcx + look.Y * tcy + look.Z * tcz) / mag
+            if math.deg(math.acos(math.clamp(dot, -1, 1))) > world.VeilAim.Fov then return nil end
+        end
+        local m = target.Motion
+        local mvx, mvz = m.VX, m.VZ
+        local t, angle = 0, nil
+        local px, py, pz = cx, cy, cz
         for _ = 1, 3 do
-            point = centre + flatVelocity * t
-            local flat = Vector3.new(point.X - origin.X, 0, point.Z - origin.Z)
-            angle, t = world.VeilAim.SolvePitch(speed, flat.Magnitude, point.Y - origin.Y)
+            px, pz = cx + mvx * t, cz + mvz * t
+            local fx, fz = px - ox, pz - oz
+            angle, t = SolvePitch(speed, math.sqrt(fx * fx + fz * fz), py - oy)
             if not angle then return nil end
         end
-        world.VeilAim.MarkPoint = point
-        local flat = Vector3.new(point.X - origin.X, 0, point.Z - origin.Z)
-        if flat.Magnitude < .01 then return nil end
-        local unit = flat.Unit
-        return Vector3.new(unit.X * math.cos(angle), math.sin(angle), unit.Z * math.cos(angle))
+        world.VeilAim.MarkX, world.VeilAim.MarkY, world.VeilAim.MarkZ = px, py, pz
+        world.VeilAim.HasMark = true
+        local fx, fz = px - ox, pz - oz
+        local flatMag = math.sqrt(fx * fx + fz * fz)
+        if flatMag < 0.01 then return nil end
+        local cosA = math.cos(angle) / flatMag
+        return Vector3.new(fx * cosA, math.sin(angle), fz * cosA)
     end
 
     world.VeilAim.Steer = function(camera, position, look, want)
-        if look:Dot(want) > .999999 or not guard.SameServer() then return end
+        if look:Dot(want) > 0.999999 or not Running() then return end
         local blended = look + (want - look) * world.VeilAim.Speed
         if blended.Magnitude < 1e-4 then return end
         camera.lookAt(position, position + blended.Unit)
     end
 
-    local function DrawArc(origin, velocity, startOffset, endY, colors)
-        local steps = BuildArc(origin, velocity, endY)
+    local function DrawArc(ox, oy, oz, vx, vy, vz, sox, soy, soz, endY, colors)
+        local steps = BuildArc(ox, oy, oz, vx, vy, vz, endY)
         if not steps then return end
+        local minDepth = if sox then 0.05 else nil
+        local invSteps = 1 / steps
         local previousX, previousY
         for i = 0, steps do
-            local fraction = i / steps
-            local point = arcPoints[i]
-            if startOffset then point += startOffset * (1 - fraction) end
-            local x, y = ProjectFast(point.X, point.Y, point.Z, if startOffset then .05 else nil)
-            if x and previousX then DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)]) end
+            local fraction = i * invSteps
+            local px, py, pz = arcX[i], arcY[i], arcZ[i]
+            if sox then
+                local w = 1 - fraction
+                px += sox * w
+                py += soy * w
+                pz += soz * w
+            end
+            local x, y = ProjectSmooth(px, py, pz, minDepth)
+            if x and previousX then
+                DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)])
+            end
             previousX, previousY = x, y
         end
     end
@@ -1836,13 +1725,16 @@ do
     local function TargetBody()
         if not frame.Ready then return nil end
         local best, bestDistance
-        for _, target in targets do
-            local position = target.Position
-            local x = position and Project(position.X, position.Y, position.Z)
-            if x and x >= 0 and x <= frame.HalfWidth * 2 then
-                local distance = math.abs(x - frame.HalfWidth)
-                if not bestDistance or distance < bestDistance then
-                    best, bestDistance = target, distance
+        local width, halfW = frame.Width, frame.HalfWidth
+        for i = 1, #targets do
+            local target = targets[i]
+            if target.HasPos then
+                local x = ProjectFast(target.PX, target.PY, target.PZ)
+                if x and x >= 0 and x <= width then
+                    local dist = math.abs(x - halfW)
+                    if not bestDistance or dist < bestDistance then
+                        best, bestDistance = target, dist
+                    end
                 end
             end
         end
@@ -1850,105 +1742,116 @@ do
     end
 
     local function EnemyArc(thrower)
-        local rootPosition, rootFrame = thrower.Root.Position, thrower.Root.CFrame
-        if not rootPosition or not rootFrame then
-            thrower.Origin = nil
+        local rootPos, rootCF = thrower.Root.Position, thrower.Root.CFrame
+        if not rootPos or not rootCF then
+            thrower.HasLine = false
             return
         end
-        local origin = rootPosition + Vector3.new(0, daggerHeight, 0)
-        local look = rootFrame.LookVector
-        if look.Magnitude < .01 then
-            thrower.Origin = nil
+        local ox, oy, oz = rootPos.X, rootPos.Y + daggerHeight, rootPos.Z
+        local look = rootCF.LookVector
+        local lmag = look.Magnitude
+        if lmag < 0.01 then
+            thrower.HasLine = false
             return
         end
-        local farthest
-        for _, target in targets do
-            if target.Team == "Survivors" and target.Position then
-                local distance = (target.Position - origin).Magnitude
-                if not farthest or distance > farthest then farthest = distance end
+        local farthestSq = 0
+        for i = 1, #targets do
+            local t = targets[i]
+            if t.Team == "Survivors" and t.HasPos then
+                local dx, dy, dz = t.PX - ox, t.PY - oy, t.PZ - oz
+                local d2 = dx * dx + dy * dy + dz * dz
+                if d2 > farthestSq then farthestSq = d2 end
             end
         end
-        local ownPosition = ownIsSurvivor and ownRoot and ownRoot.Position
-        if ownPosition then
-            local distance = (ownPosition - origin).Magnitude
-            if not farthest or distance > farthest then farthest = distance end
+        local ownPos = ownIsSurvivor and ownRoot and ownRoot.Position
+        if ownPos then
+            local dx, dy, dz = ownPos.X - ox, ownPos.Y - oy, ownPos.Z - oz
+            local d2 = dx * dx + dy * dy + dz * dz
+            if d2 > farthestSq then farthestSq = d2 end
         end
-        thrower.Origin = origin
-        thrower.Finish = origin + look.Unit * (if farthest then farthest + 10 else 100)
+        local dist = if farthestSq > 0 then math.sqrt(farthestSq) + 10 else 100
+        local scale = dist / lmag
+        thrower.OX, thrower.OY, thrower.OZ = ox, oy, oz
+        thrower.FX, thrower.FY, thrower.FZ = ox + look.X * scale, oy + look.Y * scale, oz + look.Z * scale
+        thrower.HasLine = true
     end
 
     UpdateDaggerAim = function(now, reset)
         if reset then throwers, targets, motions, nextRefresh = {}, {}, {}, 0 end
         if now >= nextRefresh then
-            nextRefresh = NextSlot(now, .25)
+            nextRefresh = NextSlot(now, 0.25)
             Refresh()
             now = tick()
         end
         if #throwers == 0 then return false end
-        for _, target in targets do
-            local position = target.Root.Position
+        for i = 1, #targets do
+            local target = targets[i]
+            local pos = target.Root.Position
             local head, left, right = target.Head.Position, target.LeftLeg.Position, target.RightLeg.Position
-            if position and head and left and right then
-                target.Position, target.HeadPosition = position, head
-                target.FeetPosition = (left + right) / 2
+            if pos and head and left and right then
+                target.HasPos = true
+                target.PX, target.PY, target.PZ = pos.X, pos.Y, pos.Z
+                target.HX, target.HY, target.HZ = head.X, head.Y, head.Z
+                target.FX, target.FZ = (left.X + right.X) * 0.5, (left.Z + right.Z) * 0.5
                 target.Bottom = math.min(left.Y, right.Y) - legHalfHeight
-                UpdateMotion(target.Motion, position, now)
+                UpdateMotion(target.Motion, pos.X, pos.Y, pos.Z, now)
             else
-                target.Position, target.HeadPosition = nil, nil
+                target.HasPos = false
             end
         end
-        local leftHeld = ismouse1pressed()
-        if leftHeld == true then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
-        local spearMode = world.KillerType == "Veil" and world.KillerCharacter and ReadAttribute(world.KillerCharacter, "spearmode") == true
-        for _, thrower in throwers do
-            if not VD.animVerified then VD.VerifyAnimationOffset(thrower.Animator) end
+        local leftHeld = ismouse1pressed() == true
+        if leftHeld then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
+        local isVeil = world.KillerType == "Veil" and world.KillerCharacter ~= nil
+        local spearMode = isVeil and ReadAttribute(world.KillerCharacter, "spearmode") == true
+        local spearEquipped = spearMode or (isVeil and ReadAttribute(world.KillerCharacter, "VeilSpearEquipped") == true)
+        for i = 1, #throwers do
+            local thrower = throwers[i]
+            if not animVerified then VerifyAnimationOffset(thrower.Animator) end
             UpdateAimState(thrower.State, thrower.Animator, now)
-            thrower.Aiming = if thrower.IsLocal
-                then (thrower.State.Aiming == true and leftHeld == true) or spearMode
-                else thrower.State.Aiming == true
+            if thrower.IsLocal then
+                thrower.SpearEquipped = spearEquipped
+                thrower.Aiming = (thrower.State.Aiming == true and leftHeld) or spearMode
+            else
+                thrower.Aiming = thrower.State.Aiming == true
+            end
+            local bodyTarget
             if thrower.IsLocal then
                 local aim = world.VeilAim
                 aim.Target = nil
                 aim.TargetLocked = false
                 local keyHeld = aim.KeyHeld and aim.KeyHeld()
-                if not keyHeld or not thrower.Aiming then aim.Locked = nil end
-                local target
+                if not keyHeld or not thrower.Aiming then aim.LockedAddr = nil end
                 if aim.Enabled and thrower.Aiming and world.KillerType == "Veil" then
-                    if aim.Locked then
-                        for _, candidate in targets do
-                            if candidate.Root == aim.Locked then target = candidate end
+                    local target
+                    if aim.LockedAddr then
+                        for j = 1, #targets do
+                            if targets[j].RootAddr == aim.LockedAddr then target = targets[j]; break end
                         end
                     end
                     local locked = target ~= nil
-                    target = target or TargetBody()
+                    if not target then
+                        bodyTarget = TargetBody()
+                        target = bodyTarget
+                    end
                     if target then
                         aim.Target = target
                         aim.TargetLocked = locked
-                        if keyHeld then aim.Locked = target.Root end
+                        if keyHeld then aim.LockedAddr = target.RootAddr end
                     end
-                end
-                if VD.bSkillLog and aim.Enabled and now >= (aim.NextDiag or 0) then
-                    aim.NextDiag = now + 3
-                    local playing = {}
-                    for track in thrower.State.Tracks or {} do
-                        local anim = memory_read("uintptr_t", track + trackAnimationOffset)
-                        if Valid(anim) then playing[#playing + 1] = ReadAnimationId(anim) end
-                    end
-                    print(string.format("[MatchaVD][veil aim] killerType=%q spearMode=%s stateAim=%s left=%s aiming=%s targets=%d body=%s mark=%s key=%s anims=%s",
-                        tostring(world.KillerType), tostring(spearMode), tostring(thrower.State.Aiming), tostring(leftHeld), tostring(thrower.Aiming),
-                        #targets, tostring(target ~= nil), tostring(aim.MarkPoint ~= nil), tostring(keyHeld), table.concat(playing, ",")))
                 end
             end
             if thrower.Aiming then
                 if thrower.IsLocal then
                     local camera = workspace.CurrentCamera
-                    local target = TargetBody()
-                    local ownPosition = ownRoot and ownRoot.Position
-                    local endY = if target then target.Bottom elseif ownPosition then ownPosition.Y - groundOffset else nil
+                    local target = bodyTarget or TargetBody()
+                    local ownPos = ownRoot and ownRoot.Position
+                    local endY = if target then target.Bottom elseif ownPos then ownPos.Y - groundOffset else nil
                     thrower.EndY = endY
                     if camera then
-                        local cframe = camera.CFrame
-                        thrower.Hit = ArcHits(cframe.Position, cframe.LookVector * charge.At(now), endY)
+                        local cf = camera.CFrame
+                        local p, l = cf.Position, cf.LookVector
+                        local spd = ChargeAt(now)
+                        thrower.Hit = ArcHits(p.X, p.Y, p.Z, l.X * spd, l.Y * spd, l.Z * spd, endY)
                     end
                 else
                     EnemyArc(thrower)
@@ -1958,59 +1861,73 @@ do
         return true
     end
 
-    RenderDaggerTrajectory = function()
-        local now = tick()
+    RenderDaggerTrajectory = function(now)
         if ismouse1pressed() == true then charge.HeldSince = charge.HeldSince or now else charge.HeldSince = nil end
-        for _, thrower in throwers do
+        for i = 1, #throwers do
+            local thrower = throwers[i]
             if thrower.IsLocal then
                 local aim = world.VeilAim
-                aim.MarkPoint = nil
+                aim.HasMark = false
                 local target = thrower.Aiming and aim.Enabled and aim.Target
                 if target then
                     local pos = target.Root.Position
                     local head = target.Head.Position
                     if pos and head then
-                        target.Position, target.HeadPosition = pos, head
+                        target.HasPos = true
+                        target.PX, target.PY, target.PZ = pos.X, pos.Y, pos.Z
+                        target.HX, target.HY, target.HZ = head.X, head.Y, head.Z
                     end
                     local camera = workspace.CurrentCamera
                     if camera then
-                        local cframe = camera.CFrame
-                        local want = aim.Solve(cframe, target, charge.At(now), aim.TargetLocked)
+                        local cf = camera.CFrame
+                        local want = aim.Solve(cf, target, ChargeAt(now), aim.TargetLocked)
                         if want and aim.KeyHeld and aim.KeyHeld() then
-                            aim.Steer(camera, cframe.Position, cframe.LookVector, want)
+                            aim.Steer(camera, cf.Position, cf.LookVector, want)
                         end
                     end
                 end
-            end
-            local point = thrower.IsLocal and thrower.Aiming and world.VeilAim.Enabled and world.VeilAim.MarkPoint
-            if point then
-                local x, y = Project(point.X, point.Y, point.Z)
-                if x then
-                    local size = world.VeilAim.XSize
-                    DrawLine(x - size, y - size, x + size, y + size, world.VeilAim.XColor)
-                    DrawLine(x - size, y + size, x + size, y - size, world.VeilAim.XColor)
-                end
-            end
-            if thrower.Aiming then
-                if thrower.IsLocal then
-                    local origin = Vector3.new(frame.PX, frame.PY, frame.PZ)
-                    local look = Vector3.new(frame.LX, frame.LY, frame.LZ)
-                    local right = Vector3.new(frame.RX, frame.RY, frame.RZ)
-                    if bDaggerTrajectory then
-                        DrawArc(origin, look * charge.At(now), right * localRightOffset + look * localForwardOffset, thrower.EndY, if thrower.Hit then hitGradient else missGradient)
+                if thrower.Aiming and aim.Enabled and aim.HasMark then
+                    local x, y = ProjectSmooth(aim.MarkX, aim.MarkY, aim.MarkZ)
+                    if x then
+                        local size = aim.XSize
+                        DrawLine(x - size, y - size, x + size, y + size, aim.XColor)
+                        DrawLine(x - size, y + size, x + size, y - size, aim.XColor)
                     end
-                elseif bDaggerTrajectory and thrower.Origin and thrower.Finish then
-                    DrawStraight(thrower.Origin, thrower.Finish, gradient)
+                end
+                if (thrower.SpearEquipped or thrower.Aiming) and bVeilCrosshair and world.KillerType == "Veil" then
+                    local cx, cy = frame.HalfWidth, frame.HalfHeight
+                    local gap, len = 4, 9
+                    DrawLine(cx - gap - len, cy, cx - gap, cy, crosshairColor)
+                    DrawLine(cx + gap, cy, cx + gap + len, cy, crosshairColor)
+                    DrawLine(cx, cy - gap - len, cx, cy - gap, crosshairColor)
+                    DrawLine(cx, cy + gap, cx, cy + gap + len, crosshairColor)
+                end
+                if thrower.Aiming and bDaggerTrajectory then
+                    local spd = ChargeAt(now)
+                    DrawArc(
+                        frame.PX, frame.PY, frame.PZ,
+                        frame.LX * spd, frame.LY * spd, frame.LZ * spd,
+                        frame.RX * localRightOffset + frame.LX * localForwardOffset,
+                        frame.RY * localRightOffset + frame.LY * localForwardOffset,
+                        frame.RZ * localRightOffset + frame.LZ * localForwardOffset,
+                        thrower.EndY,
+                        if thrower.Hit then hitGradient else missGradient
+                    )
+                end
+            elseif thrower.Aiming and bDaggerTrajectory then
+                EnemyArc(thrower)
+                if thrower.HasLine then
+                    DrawStraight(thrower.OX, thrower.OY, thrower.OZ, thrower.FX, thrower.FY, thrower.FZ, gradient)
                 end
             end
         end
     end
 end
 
+-- World player / killer refresh
 local function RefreshWorld(now)
-    local player = Players.LocalPlayer
-    world.LocalTeam = TeamName(player)
-    local character = player.Character
+    world.LocalTeam = TeamName(LocalPlayer)
+    local character = LocalPlayer.Character
     world.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
     local killerCharacter
     for _, other in Players:GetPlayers() do
@@ -2030,67 +1947,103 @@ local function RefreshWorld(now)
     end
 end
 
-local RenderMapEntities, UpdateZombiePositions
-
--- Bear traps and Cure zombies. Uses the normal instance API (no memory offsets), so it
--- keeps working when the offsets server is down, and does not depend on the killer type.
+-- Bear traps and Cure zombies (render-rate smooth bones, flat arrays, zero per-frame allocations)
+local RenderMapEntities
 do
     local traps, zombies = {}, {}
+    local trapList, zombieList = {}, {}
     local limbs = {"Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"}
     local classifyWindow = 3
 
-    local function PartCFrame(part)
-        if not part then return nil end
-        local ok, cf = pcall(function() return part.CFrame end)
-        if ok and cf then return cf.Position, cf.UpVector end
+    local function RebuildEntityLists()
+        local tl, zl = {}, {}
+        for _, t in pairs(traps) do tl[#tl + 1] = t end
+        for _, z in pairs(zombies) do zl[#zl + 1] = z end
+        trapList, zombieList = tl, zl
     end
 
-    UpdateZombiePositions = function()
-        for _, zombie in zombies do
+    local function GetLimbPosUp(part)
+        if not part then return nil end
+        local ok, cf = pcall(ReadPartCFrame, part)
+        if ok and cf then
+            local p, u = cf.Position, cf.UpVector
+            return p.X, p.Y, p.Z, u.X, u.Y, u.Z
+        end
+        return nil
+    end
+
+    local function UpdateZombiePositions()
+        for i = 1, #zombieList do
+            local zombie = zombieList[i]
             local parts = zombie.Parts
-            local head = PartCFrame(parts.Head)
-            local torso, torsoUp = PartCFrame(parts.Torso)
-            local bones
-            if head and torso then
-                local neck, pelvis = torso + torsoUp, torso - torsoUp
-                bones = {{head, neck}, {neck, pelvis}}
-                for _, side in {"Left", "Right"} do
-                    local arm, armUp = PartCFrame(parts[side .. " Arm"])
-                    if arm then
-                        local shoulder = arm + armUp
-                        bones[#bones + 1] = {neck, shoulder}
-                        bones[#bones + 1] = {shoulder, arm - armUp}
-                    end
-                    local leg, legUp = PartCFrame(parts[side .. " Leg"])
-                    if leg then
-                        local hip = leg + legUp
-                        bones[#bones + 1] = {pelvis, hip}
-                        bones[#bones + 1] = {hip, leg - legUp}
-                    end
+            local hx, hy, hz = GetLimbPosUp(parts.Head)
+            local tx, ty, tz, tux, tuy, tuz = GetLimbPosUp(parts.Torso)
+            local coords = zombie.Coords
+            local n = 0
+            if hx and tx then
+                local nx, ny, nz = tx + tux, ty + tuy, tz + tuz
+                local px, py, pz = tx - tux, ty - tuy, tz - tuz
+                coords[1], coords[2], coords[3], coords[4], coords[5], coords[6] = hx, hy, hz, nx, ny, nz
+                coords[7], coords[8], coords[9], coords[10], coords[11], coords[12] = nx, ny, nz, px, py, pz
+                n = 12
+                local laX, laY, laZ, laUX, laUY, laUZ = GetLimbPosUp(parts["Left Arm"])
+                if laX then
+                    local sx, sy, sz = laX + laUX, laY + laUY, laZ + laUZ
+                    coords[n + 1], coords[n + 2], coords[n + 3], coords[n + 4], coords[n + 5], coords[n + 6] = nx, ny, nz, sx, sy, sz
+                    coords[n + 7], coords[n + 8], coords[n + 9], coords[n + 10], coords[n + 11], coords[n + 12] = sx, sy, sz, laX - laUX, laY - laUY, laZ - laUZ
+                    n += 12
                 end
+                local raX, raY, raZ, raUX, raUY, raUZ = GetLimbPosUp(parts["Right Arm"])
+                if raX then
+                    local sx, sy, sz = raX + raUX, raY + raUY, raZ + raUZ
+                    coords[n + 1], coords[n + 2], coords[n + 3], coords[n + 4], coords[n + 5], coords[n + 6] = nx, ny, nz, sx, sy, sz
+                    coords[n + 7], coords[n + 8], coords[n + 9], coords[n + 10], coords[n + 11], coords[n + 12] = sx, sy, sz, raX - raUX, raY - raUY, raZ - raUZ
+                    n += 12
+                end
+                local llX, llY, llZ, llUX, llUY, llUZ = GetLimbPosUp(parts["Left Leg"])
+                if llX then
+                    local sx, sy, sz = llX + llUX, llY + llUY, llZ + llUZ
+                    coords[n + 1], coords[n + 2], coords[n + 3], coords[n + 4], coords[n + 5], coords[n + 6] = px, py, pz, sx, sy, sz
+                    coords[n + 7], coords[n + 8], coords[n + 9], coords[n + 10], coords[n + 11], coords[n + 12] = sx, sy, sz, llX - llUX, llY - llUY, llZ - llUZ
+                    n += 12
+                end
+                local rlX, rlY, rlZ, rlUX, rlUY, rlUZ = GetLimbPosUp(parts["Right Leg"])
+                if rlX then
+                    local sx, sy, sz = rlX + rlUX, rlY + rlUY, rlZ + rlUZ
+                    coords[n + 1], coords[n + 2], coords[n + 3], coords[n + 4], coords[n + 5], coords[n + 6] = px, py, pz, sx, sy, sz
+                    coords[n + 7], coords[n + 8], coords[n + 9], coords[n + 10], coords[n + 11], coords[n + 12] = sx, sy, sz, rlX - rlUX, rlY - rlUY, rlZ - rlUZ
+                    n += 12
+                end
+                zombie.HX, zombie.HY, zombie.HZ = hx, hy + 1.5, hz
+                zombie.HasHead = true
+            else
+                zombie.HasHead = false
             end
-            zombie.Bones, zombie.Head = bones, head
+            zombie.CoordCount = n
         end
     end
 
-    AddJob("Map entities", false, function()
+    SpawnLoop("Map entities", function()
         local known, firstSeen = {}, {}
         local mapAddress
         while Running() do
             local wantTraps, wantZombies = bTrapESP, bZombieESP
-            if not wantTraps then traps = {} end
-            if not wantZombies then zombies = {} end
-            local map = workspace:FindFirstChild("Map")
-            if not (wantTraps or wantZombies) or not isrbxactive() or not map then
+            if not wantTraps and #trapList > 0 then table.clear(traps); trapList = {} end
+            if not wantZombies and #zombieList > 0 then table.clear(zombies); zombieList = {} end
+            local map = (wantTraps or wantZombies) and isrbxactive() and workspace:FindFirstChild("Map")
+            if not map then
                 mapAddress = nil
-                Sleep(.5)
+                task.wait(0.5)
             else
                 if map.Address ~= mapAddress then
-                    mapAddress, known, firstSeen, traps, zombies = map.Address, {}, {}, {}, {}
+                    mapAddress = map.Address
+                    table.clear(known); table.clear(firstSeen); table.clear(traps); table.clear(zombies)
+                    trapList, zombieList = {}, {}
                 end
                 local now = tick()
                 local seen = {}
                 local queue = map:GetChildren()
+                local changed = false
                 local index, checked = 1, 0
                 while index <= #queue and index <= 20000 do
                     local child = queue[index]
@@ -2098,28 +2051,38 @@ do
                     local address = child.Address
                     if not seen[address] then
                         seen[address] = true
-                        local name = child.Name
-                        if known[address] == nil then
+                        local kind = known[address]
+                        if kind == nil then
+                            local name = child.Name
                             if string.match(name, "^%d+$") then
-                                known[address] = "Folder"
+                                kind = "Folder"
+                                known[address] = kind
                             elseif name == "BearTrap" then
                                 local cube = child:FindFirstChild("Cube")
-                                local position = cube and cube.Position
-                                if position then
-                                    traps[address] = {Position = position}
-                                    known[address] = "Trap"
+                                local pos = cube and cube.Position
+                                if pos then
+                                    traps[address] = {
+                                        X = pos.X, Y = pos.Y, Z = pos.Z,
+                                        TopVec = Vector3.new(pos.X, pos.Y + 0.55, pos.Z),
+                                        BotVec = Vector3.new(pos.X, pos.Y - 0.55, pos.Z),
+                                        Dist = -1, Label = "",
+                                    }
+                                    kind = "Trap"
+                                    known[address] = kind
+                                    changed = true
                                 end
                             elseif wantZombies and child.ClassName == "Model" then
                                 firstSeen[address] = firstSeen[address] or now
-                                local humanoid = child:FindFirstChild("Humanoid")
-                                if humanoid and child:FindFirstChild("HumanoidRootPart") and child:FindFirstChild("RagdollConstraints") then
+                                if child:FindFirstChild("Humanoid") and child:FindFirstChild("HumanoidRootPart") and child:FindFirstChild("RagdollConstraints") then
                                     if Players:FindFirstChild(name) then
                                         known[address] = false
                                     else
                                         local parts = {}
-                                        for _, limb in limbs do parts[limb] = child:FindFirstChild(limb) end
-                                        zombies[address] = {Parts = parts}
-                                        known[address] = "Zombie"
+                                        for i = 1, #limbs do parts[limbs[i]] = child:FindFirstChild(limbs[i]) end
+                                        zombies[address] = {Parts = parts, Coords = table.create(60), CoordCount = 0, HasHead = false}
+                                        kind = "Zombie"
+                                        known[address] = kind
+                                        changed = true
                                     end
                                 elseif now - firstSeen[address] > classifyWindow then
                                     known[address] = false
@@ -2128,132 +2091,77 @@ do
                                 known[address] = false
                             end
                             checked += 1
-                            if checked % 200 == 0 then Yield() end
+                            if checked % 200 == 0 then task.wait() end
                         end
-                        if known[address] == "Folder" then
-                            for _, grandchild in child:GetChildren() do queue[#queue + 1] = grandchild end
+                        if kind == "Folder" then
+                            local gkids = child:GetChildren()
+                            for g = 1, #gkids do queue[#queue + 1] = gkids[g] end
                         end
                     end
                 end
-                for address in known do
+                for address in pairs(known) do
                     if not seen[address] then
+                        if traps[address] or zombies[address] then changed = true end
                         known[address], firstSeen[address], traps[address], zombies[address] = nil, nil, nil, nil
                     end
                 end
-                Sleep(1)
+                if changed then RebuildEntityLists() end
+                task.wait(0.75)
             end
         end
     end)
 
     RenderMapEntities = function()
-        for _, trap in traps do
-            local p = trap.Position
-            local tx, ty = ProjectFast(p.X, p.Y + .55, p.Z)
-            local bx, by = ProjectFast(p.X, p.Y - .55, p.Z)
-            if tx and bx then
-                local cx = (tx + bx) * .5
-                local height = math.max(12, by - ty)
-                local width = math.max(18, height * 1.15)
-                local left = math.floor(cx - width * .5 + .5)
-                local topY = math.floor(ty + .5)
-                local wInt = math.floor(width + .5)
-                local hInt = math.floor(height + .5)
-                local right = left + wInt
-                local bottomY = topY + hInt
-                local arm = math.floor(math.clamp(math.min(wInt, hInt) * .28, 4, 14) + .5)
-                DrawLine(left, topY, right, topY, trapColor)
-                DrawLine(right, topY, right, bottomY, trapColor)
-                DrawLine(right, bottomY, left, bottomY, trapColor)
-                DrawLine(left, bottomY, left, topY, trapColor)
-                DrawLine(left, topY + arm, left, topY, trapColor)
-                DrawLine(left, topY, left + arm, topY, trapColor)
-                DrawLine(right - arm, topY, right, topY, trapColor)
-                DrawLine(right, topY, right, topY + arm, trapColor)
-                DrawLine(left, bottomY - arm, left, bottomY, trapColor)
-                DrawLine(left, bottomY, left + arm, bottomY, trapColor)
-                DrawLine(right - arm, bottomY, right, bottomY, trapColor)
-                DrawLine(right, bottomY, right, bottomY - arm, trapColor)
-                local dx, dy, dz = p.X - frame.PX, p.Y - frame.PY, p.Z - frame.PZ
-                local dist = math.floor(math.sqrt(dx * dx + dy * dy + dz * dz) + .5)
-                DrawText(math.floor(cx + .5), topY - 15, string.format("Trap %dm", dist), trapColor)
+        if bTrapESP and #trapList > 0 then
+            local fpx, fpy, fpz = frame.PX, frame.PY, frame.PZ
+            local fw, fh = frame.Width, frame.Height
+            for i = 1, #trapList do
+                local trap = trapList[i]
+                local tx, ty = ProjectVec(trap.TopVec, trap.X, trap.Y + 0.55, trap.Z)
+                local bx, by = ProjectVec(trap.BotVec, trap.X, trap.Y - 0.55, trap.Z)
+                if tx and bx and tx >= -60 and tx <= fw + 60 and by >= -60 and ty <= fh + 60 then
+                    local cx = (tx + bx) * 0.5
+                    local height = math.max(12, by - ty)
+                    local width = math.max(18, height * 1.15)
+                    local left = cx - width * 0.5
+                    local topY = ty
+                    local right = left + width
+                    local bottomY = topY + height
+                    DrawLine(left, topY, right, topY, trapColor)
+                    DrawLine(right, topY, right, bottomY, trapColor)
+                    DrawLine(right, bottomY, left, bottomY, trapColor)
+                    DrawLine(left, bottomY, left, topY, trapColor)
+                    local dx, dy, dz = trap.X - fpx, trap.Y - fpy, trap.Z - fpz
+                    local dist = math.floor(math.sqrt(dx * dx + dy * dy + dz * dz) + 0.5)
+                    if trap.Dist ~= dist then
+                        trap.Dist = dist
+                        trap.Label = "Trap " .. tostring(dist) .. "m"
+                    end
+                    DrawText(cx, topY - 15, trap.Label, trapColor)
+                end
             end
         end
-        for _, zombie in zombies do
-            for _, bone in zombie.Bones or {} do
-                local a, b = bone[1], bone[2]
-                local ax, ay = ProjectFast(a.X, a.Y, a.Z)
-                local bx, by = ProjectFast(b.X, b.Y, b.Z)
-                if ax and bx then DrawLine(ax, ay, bx, by, zombieColor) end
-            end
-            local head = zombie.Head
-            if head then
-                local x, y = ProjectFast(head.X, head.Y + 1.5, head.Z)
-                if x then DrawText(x, y, "Zombie", zombieColor) end
+        if bZombieESP and #zombieList > 0 then
+            UpdateZombiePositions()
+            for z = 1, #zombieList do
+                local zombie = zombieList[z]
+                local coords = zombie.Coords
+                for i = 1, zombie.CoordCount, 6 do
+                    local ax, ay = ProjectSmooth(coords[i], coords[i + 1], coords[i + 2])
+                    local bx, by = ProjectSmooth(coords[i + 3], coords[i + 4], coords[i + 5])
+                    if ax and bx then DrawLine(ax, ay, bx, by, zombieColor) end
+                end
+                if zombie.HasHead then
+                    local x, y = ProjectSmooth(zombie.HX, zombie.HY, zombie.HZ)
+                    if x then DrawText(x, y, "Zombie", zombieColor) end
+                end
             end
         end
     end
 end
-local UpdateAutoCrouch, ReleaseCrouch
 
-do
-    local crouching = false
-    local heldKey
-    local cachedKey, cachedToggle, nextKeyRead = 0xA2, false, 0
-    local keyNames = {
-        LeftControl = 0xA2, RightControl = 0xA3, LeftShift = 0xA0, RightShift = 0xA1,
-        LeftAlt = 0xA4, RightAlt = 0xA5, Space = 0x20, Tab = 0x09, CapsLock = 0x14,
-    }
-    for c = 0x41, 0x5A do keyNames[string.char(c)] = c end
-    for c = 0, 9 do keyNames[tostring(c)] = 0x30 + c end
-
-    -- the game's crouch bind is user-configurable (kb_crouch) and may be toggle (crouchtoggle)
-    local function CrouchSettings(now)
-        if now >= nextKeyRead then
-            nextKeyRead = now + 1
-            local player = Players.LocalPlayer
-            local name = player and player:GetAttribute("kb_crouch")
-            if type(name) ~= "string" or name == "" then name = "LeftControl" end
-            if name == "LeftControl" and player and player:GetAttribute("RetroShoulder") ~= nil then name = "C" end
-            cachedKey = keyNames[name] or 0xA2
-            cachedToggle = player and player:GetAttribute("crouchtoggle") == true or false
-        end
-        return cachedKey, cachedToggle
-    end
-
-    local function Tap(key)
-        keypress(key)
-        task.spawn(function()
-            wait(.05)
-            keyrelease(key)
-        end)
-    end
-
-    ReleaseCrouch = function()
-        if crouching then
-            local key, toggle = heldKey or 0xA2, cachedToggle
-            if toggle then Tap(key) else keyrelease(key) end
-        end
-        crouching, heldKey = false, nil
-    end
-
-    UpdateAutoCrouch = function()
-        local crouch = parry.Crouch
-        local killerPosition, localPosition = parry.KillerPosition, parry.LocalPosition
-        local shouldCrouch = crouch ~= nil and killerPosition ~= nil and localPosition ~= nil
-            and (localPosition - killerPosition).Magnitude <= crouch.Config.Range
-        if shouldCrouch and not crouching then
-            local key, toggle = CrouchSettings(tick())
-            heldKey = key
-            if toggle then Tap(key) else keypress(key) end
-            crouching = true
-        elseif not shouldCrouch and crouching then
-            ReleaseCrouch()
-        end
-    end
-end
-
+-- Info HUD (dirty-flagged rendering: zero per-frame Drawing writes when unchanged)
 local UpdateInfoHud, RenderInfoHud
-
 do
     local style = {
         File = "vd_hud.txt",
@@ -2268,7 +2176,6 @@ do
         Background = Color3.fromRGB(18, 19, 22),
         Border = Color3.fromRGB(48, 50, 56),
         Bar = Color3.fromRGB(22, 23, 27),
-        Accent = Color3.fromRGB(82, 209, 100),
         Divider = Color3.fromRGB(42, 44, 50),
         BarBg = Color3.fromRGB(46, 48, 54),
         TextColor = Color3.fromRGB(235, 236, 240),
@@ -2307,52 +2214,82 @@ do
             }},
         },
     }
-    style.CommonAttributes = {
-        {Attribute = "Immobile", Name = "Stunned", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "IsCarrying", Name = "Carrying", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "IsChasing", Name = "Chasing", Kind = "Bool", TrueColor = style.Working},
-        {Attribute = "speedboost", Name = "Speed", Kind = "Number", Prefix = "x", Decimals = 2, NormalValue = 1, Missing = 1, ChangedColor = style.Working},
-    }
 
-    local hud = {X = 40, Y = 200, Width = 256, Lines = {}, NextGenerators = 0, NextKiller = 0, NextRead = 0, NextPerks = 0, Perks = {}, Values = {}, Shown = {}, ReadIndex = 0, WasDown = false}
+    -- Byte-indexed character width table (zero string.sub allocations)
+    local charW = {}
+    for b = 0, 127 do charW[b] = 5.8 end
+    for b = 65, 90 do charW[b] = 7.0 end
+    for _, ch in {"i", "l", "I", "1", ".", ":", " ", "|"} do charW[string.byte(ch)] = 3.5 end
+    for _, ch in {"f", "j", "r", "t", "/", "-"} do charW[string.byte(ch)] = 4.5 end
+    for _, ch in {"M", "W", "%", "m", "w"} do charW[string.byte(ch)] = 8.0 end
+
+    local function TextWidth(str)
+        local w = 0
+        for i = 1, #str do
+            w += charW[string.byte(str, i)] or 5.8
+        end
+        return math.ceil(w)
+    end
+
+    local hud = {
+        X = 40, Y = 200, Width = 256, Height = 0,
+        Lines = {}, NextKiller = 0, NextRead = 0, NextPerks = 0,
+        Perks = {}, Values = {}, Shown = {}, ReadIndex = 0,
+        WasDown = false, Dirty = true, Visible = false, Created = false,
+    }
     if isfile(style.File) then
         local x, y, w = string.match(readfile(style.File), "(%-?%d+) (%-?%d+) (%d+)")
-        if x then hud.X, hud.Y, hud.Width = tonumber(x), tonumber(y), math.max(tonumber(w), style.MinWidth) end
+        if x then
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize
+            local maxX = if vp and vp.X > 100 then vp.X - 100 else 1800
+            local maxY = if vp and vp.Y > 100 then vp.Y - 60 else 1000
+            hud.X = math.clamp(tonumber(x), 0, maxX)
+            hud.Y = math.clamp(tonumber(y), 0, maxY)
+            hud.Width = math.max(tonumber(w), style.MinWidth)
+        end
     end
+
+    local background, border, bar, headerLine, grip1, grip2, grip3, title
+    local rows, vals, barsBg, barsFill, dividers, arrowLines, parts
 
     local function Create(kind, properties)
         local object = Drawing.new(kind)
         if kind == "Text" and textFont then object.Font = textFont end
-        for key, value in properties do object[key] = value end
+        for key, value in pairs(properties) do object[key] = value end
         object.Visible = false
         allDrawings[#allDrawings + 1] = object
         return {Object = object, Visible = false}
     end
 
-    local background = Create("Square", {Filled = true, Color = style.Background, Transparency = .92, Rounding = 8, ZIndex = 10})
-    local border = Create("Square", {Filled = false, Thickness = 1, Color = style.Border, Transparency = .95, Rounding = 8, ZIndex = 11})
-    local bar = Create("Square", {Filled = true, Color = style.Bar, Transparency = .95, Rounding = 8, ZIndex = 11})
-    local headerLine = Create("Square", {Filled = true, Color = style.Divider, Transparency = .95, ZIndex = 12})
-    local grip1 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
-    local grip2 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
-    local grip3 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = .85, ZIndex = 13})
-    local title = Create("Text", {Size = style.TextSize, Outline = true, Center = false, Color = style.TextColor, Text = "Info HUD", ZIndex = 13})
-    local rows, vals, barsBg, barsFill, dividers = {}, {}, {}, {}, {}
-    for i = 1, style.MaxLines do
-        rows[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
-        vals[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
-        barsBg[i] = Create("Square", {Filled = true, Color = style.BarBg, Transparency = .95, Rounding = 3, ZIndex = 12})
-        barsFill[i] = Create("Square", {Filled = true, Color = style.Done, Transparency = 1, Rounding = 3, ZIndex = 13})
-        dividers[i] = Create("Square", {Filled = true, Color = style.Divider, Transparency = .9, ZIndex = 12})
+    -- Lazy-allocate HUD Drawings only if the user actually turns Info HUD on
+    local function EnsureHudDrawings()
+        if hud.Created then return end
+        hud.Created = true
+        background = Create("Square", {Filled = true, Color = style.Background, Transparency = 0.92, Rounding = 8, ZIndex = 10})
+        border = Create("Square", {Filled = false, Thickness = 1, Color = style.Border, Transparency = 0.95, Rounding = 8, ZIndex = 11})
+        bar = Create("Square", {Filled = true, Color = style.Bar, Transparency = 0.95, Rounding = 8, ZIndex = 11})
+        headerLine = Create("Square", {Filled = true, Color = style.Divider, Transparency = 0.95, ZIndex = 12})
+        grip1 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = 0.85, ZIndex = 13})
+        grip2 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = 0.85, ZIndex = 13})
+        grip3 = Create("Circle", {Filled = true, NumSides = 8, Radius = 1.2, Color = style.Muted, Transparency = 0.85, ZIndex = 13})
+        title = Create("Text", {Size = style.TextSize, Outline = true, Center = false, Color = style.TextColor, Text = "Info HUD", ZIndex = 13})
+        rows, vals, barsBg, barsFill, dividers, arrowLines = {}, {}, {}, {}, {}, {}
+        for i = 1, style.MaxLines do
+            rows[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
+            vals[i] = Create("Text", {Size = style.TextSize, Outline = true, Center = false, ZIndex = 13})
+            barsBg[i] = Create("Square", {Filled = true, Color = style.BarBg, Transparency = 0.95, Rounding = 3, ZIndex = 12})
+            barsFill[i] = Create("Square", {Filled = true, Color = style.Done, Transparency = 1, Rounding = 3, ZIndex = 13})
+            dividers[i] = Create("Square", {Filled = true, Color = style.Divider, Transparency = 0.9, ZIndex = 12})
+        end
+        for i = 1, 24 do
+            arrowLines[i] = {
+                Left = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
+                Right = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
+            }
+        end
+        parts = {background, border, bar, headerLine, grip1, grip2, grip3, title}
     end
-    local arrowLines = {}
-    for i = 1, 24 do
-        arrowLines[i] = {
-            Left = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
-            Right = Create("Line", {Thickness = 1.5, Transparency = 1, ZIndex = 13}),
-        }
-    end
-    local parts = {background, border, bar, headerLine, grip1, grip2, grip3, title}
 
     local function Show(entry, visible)
         if entry.Visible ~= visible then
@@ -2362,9 +2299,10 @@ do
     end
 
     local function Place(entry, key, x, y)
-        x, y = math.floor(x + .5), math.floor(y + .5)
-        if entry[key .. "X"] ~= x or entry[key .. "Y"] ~= y then
-            entry[key .. "X"], entry[key .. "Y"] = x, y
+        x, y = math.floor(x + 0.5), math.floor(y + 0.5)
+        local kx, ky = key .. "X", key .. "Y"
+        if entry[kx] ~= x or entry[ky] ~= y then
+            entry[kx], entry[ky] = x, y
             entry.Object[key] = Vector2.new(x, y)
         end
     end
@@ -2389,20 +2327,6 @@ do
             if mapped then return mapped.Text, mapped.Color or style.TextColor end
             return text, shown.OtherColor or style.TextColor
         end
-        if shown.Kind == "Active" then
-            local ts = tonumber(value)
-            local ref = (ts and ts > 1e9) and os.time() or tick()
-            if ts and ts > ref then return "Active", style.Failing end
-            return "Idle", style.Muted
-        end
-        if shown.Kind == "Cooldown" then
-            local ts = tonumber(value)
-            if not ts or ts <= 0 then return "Ready", style.Done end
-            local ref = if ts > 1e9 then os.time() else tick()
-            local rem = ts - ref
-            if rem <= 0 then return "Ready", style.Done end
-            return string.format("%.1fs", rem), style.Working
-        end
         local number = tonumber(value)
         if not number then return tostring(value), style.TextColor end
         local color = if shown.NormalValue and number > shown.NormalValue + 1e-6 then shown.ChangedColor else style.TextColor
@@ -2418,28 +2342,29 @@ do
         return (shown.Prefix or "") .. text, color
     end
 
-    local function RefreshLines()
+    local function RefreshLines(now)
         local addresses = {}
-        for address in trackers.Generators.Entries do addresses[#addresses + 1] = address end
+        for address in pairs(trackers.Generators.Entries) do addresses[#addresses + 1] = address end
         table.sort(addresses)
         local doneCount = 0
         local genLines = {}
-        for idx, address in addresses do
-            local entry = trackers.Generators.Entries[address]
+        for idx = 1, #addresses do
+            local entry = trackers.Generators.Entries[addresses[idx]]
             local state = entry.State
             if state == "Done" then doneCount += 1 end
             local color = if state == "Done" then style.Done elseif state == "Falling" then style.Failing elseif state == "Rising" then style.Working else style.Idle
-            local pct = tonumber(string.match(entry.Text or "", "(%d+)"))
-            local frac = pct and math.clamp(pct / 100, 0, 1) or (state == "Done" and 1 or 0)
+            local frac = if state == "Done" then 1 else math.clamp((entry.Pct or 0) * 0.01, 0, 1)
             local pctText = if entry.Text ~= "" then entry.Text else "?"
             local etaText
             if state == "Rising" and entry.EtaEnd then
-                local s = math.max(1, math.ceil(entry.EtaEnd - tick()))
+                local s = math.max(1, math.ceil(entry.EtaEnd - now))
                 etaText = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
             end
+            local valStr = if etaText then (etaText .. " " .. pctText) else pctText
             genLines[#genLines + 1] = {
                 Text = "G" .. tostring(idx),
-                Value = if etaText then (etaText .. " " .. pctText) else pctText,
+                Value = valStr,
+                ValWidth = TextWidth(valStr),
                 Color = style.Muted,
                 ValueColor = color,
                 Progress = frac,
@@ -2449,14 +2374,17 @@ do
                 Repairers = entry.Repairers or 0,
             }
         end
-        local lines = {{Text = "Generators", Value = string.format("%d / %d", doneCount, #addresses), Color = style.Heading, ValueColor = style.Muted, Heading = true}}
-        for _, gl in genLines do lines[#lines + 1] = gl end
-        if #addresses == 0 then lines[#lines + 1] = {Text = "No generators found", Color = style.Muted} end
-        lines[#lines + 1] = {Gap = true}
+        local genHdrVal = string.format("%d / %d", doneCount, #addresses)
+        local out = {{Text = "Generators", Value = genHdrVal, ValWidth = TextWidth(genHdrVal), Color = style.Heading, ValueColor = style.Muted}}
+        for i = 1, #genLines do out[#out + 1] = genLines[i] end
+        if #addresses == 0 then out[#out + 1] = {Text = "No generators found", Color = style.Muted} end
+        out[#out + 1] = {Gap = true}
         local giftCount = world.GiftCount or 0
-        lines[#lines + 1] = {
+        local giftVal = tostring(giftCount)
+        out[#out + 1] = {
             Text = "Gifts left",
-            Value = tostring(giftCount),
+            Value = giftVal,
+            ValWidth = TextWidth(giftVal),
             Color = style.TextColor,
             ValueColor = if giftCount > 0 then giftColor else style.Done,
         }
@@ -2468,39 +2396,39 @@ do
         else
             vaultText, vaultColor = "OFF", style.Muted
         end
-        lines[#lines + 1] = {
+        out[#out + 1] = {
             Text = "Always vault",
             Value = vaultText,
+            ValWidth = TextWidth(vaultText),
             Color = style.TextColor,
             ValueColor = vaultColor,
         }
-        lines[#lines + 1] = {Gap = true}
-        lines[#lines + 1] = {Text = "Killer", Value = if world.KillerType ~= "" then world.KillerType else nil, Color = style.Heading, ValueColor = style.Muted, Heading = true}
+        out[#out + 1] = {Gap = true}
+        local kType = if world.KillerType ~= "" then world.KillerType else nil
+        out[#out + 1] = {Text = "Killer", Value = kType, ValWidth = kType and TextWidth(kType) or 0, Color = style.Heading, ValueColor = style.Muted}
         if not world.KillerCharacter then
-            lines[#lines + 1] = {Text = "No killer found", Color = style.Muted}
+            out[#out + 1] = {Text = "No killer found", Color = style.Muted}
         else
-            for _, shown in hud.Shown do
+            for i = 1, #hud.Shown do
+                local shown = hud.Shown[i]
                 local valText, valColor = FormatValue(shown, hud.Values[shown.Attribute])
-                lines[#lines + 1] = {Text = shown.Name, Value = valText, Color = style.TextColor, ValueColor = valColor}
+                out[#out + 1] = {Text = shown.Name, Value = valText, ValWidth = TextWidth(valText), Color = style.TextColor, ValueColor = valColor}
             end
-            lines[#lines + 1] = {Gap = true}
-            lines[#lines + 1] = {Text = "Perks", Color = style.Heading, Heading = true}
-            for _, perk in hud.Perks do lines[#lines + 1] = {Text = "- " .. perk, Color = style.Muted} end
-            if #hud.Perks == 0 then lines[#lines + 1] = {Text = "No perks detected", Color = style.Muted} end
+            out[#out + 1] = {Gap = true}
+            out[#out + 1] = {Text = "Perks", Color = style.Heading}
+            for i = 1, #hud.Perks do out[#out + 1] = {Text = "- " .. hud.Perks[i], Color = style.Muted} end
+            if #hud.Perks == 0 then out[#out + 1] = {Text = "No perks detected", Color = style.Muted} end
         end
-        hud.Lines = lines
+        hud.Lines = out
+        hud.Dirty = true
     end
 
-    local showCommonAttributes = false
     local function ReadNextAttribute()
         local killer = world.KillerCharacter
         if killer ~= hud.Killer or world.KillerType ~= hud.KillerType then
             hud.Killer, hud.KillerType, hud.Values, hud.ReadIndex = killer, world.KillerType, {}, 0
             local shownList = {}
             for _, shown in style.KillerAttributes[world.KillerType] or {} do shownList[#shownList + 1] = shown end
-            if showCommonAttributes then
-                for _, shown in style.CommonAttributes do shownList[#shownList + 1] = shown end
-            end
             hud.Shown = shownList
         end
         if not killer or #hud.Shown == 0 then return end
@@ -2510,15 +2438,16 @@ do
     end
 
     local function HandleMouse()
+        local down = ismouse1pressed() == true
+        if not down and not hud.WasDown and not hud.Drag then return end
         local mouse = hud.Mouse
         if not mouse then
-            mouse = Players.LocalPlayer:GetMouse()
+            mouse = LocalPlayer:GetMouse()
             hud.Mouse = mouse
         end
-        local down = ismouse1pressed() == true
         local x, y = mouse.X, mouse.Y
         if down and not hud.WasDown then
-            local height = hud.Height or 0
+            local height = hud.Height
             if x >= hud.X + hud.Width - style.GripSize - 2 and x <= hud.X + hud.Width and y >= hud.Y + height - style.GripSize - 2 and y <= hud.Y + height then
                 hud.Drag, hud.OffsetX = "Resize", hud.X + hud.Width - x
             elseif x >= hud.X and x <= hud.X + hud.Width and y >= hud.Y and y <= hud.Y + style.TitleHeight then
@@ -2526,13 +2455,15 @@ do
             end
         elseif not down and hud.Drag then
             hud.Drag = nil
-            writefile(style.File, string.format("%d %d %d", math.floor(hud.X), math.floor(hud.Y), math.floor(hud.Width)))
+            pcall(writefile, style.File, string.format("%d %d %d", math.floor(hud.X), math.floor(hud.Y), math.floor(hud.Width)))
         end
         hud.WasDown = down
         if hud.Drag == "Move" then
-            hud.X, hud.Y = x + hud.OffsetX, y + hud.OffsetY
+            local nx, ny = x + hud.OffsetX, y + hud.OffsetY
+            if nx ~= hud.X or ny ~= hud.Y then hud.X, hud.Y, hud.Dirty = nx, ny, true end
         elseif hud.Drag == "Resize" then
-            hud.Width = math.max(x + hud.OffsetX - hud.X, style.MinWidth)
+            local nw = math.max(x + hud.OffsetX - hud.X, style.MinWidth)
+            if nw ~= hud.Width then hud.Width, hud.Dirty = nw, true end
         end
     end
 
@@ -2556,103 +2487,96 @@ do
     end
 
     UpdateInfoHud = function(now)
-        HandleMouse()
         ReadPerks(now)
         if now >= hud.NextRead then
-            hud.NextRead = now + .06
+            hud.NextRead = now + 0.08
             ReadNextAttribute()
         end
         if now >= hud.NextKiller then
-            hud.NextKiller = NextSlot(now, .37)
-            RefreshLines()
+            hud.NextKiller = NextSlot(now, 0.37)
+            RefreshLines(now)
         end
-    end
-
-    local function TextWidth(entry, str)
-        local w = 0
-        for i = 1, #str do
-            local ch = string.sub(str, i, i)
-            if ch == "i" or ch == "l" or ch == "I" or ch == "1" or ch == "." or ch == ":" or ch == " " or ch == "|" then
-                w += 3.5
-            elseif ch == "f" or ch == "j" or ch == "r" or ch == "t" or ch == "/" or ch == "-" then
-                w += 4.5
-            elseif ch == "M" or ch == "W" or ch == "%" or ch == "m" or ch == "w" then
-                w += 8
-            elseif ch >= "A" and ch <= "Z" then
-                w += 7
-            else
-                w += 5.8
-            end
-        end
-        return math.ceil(w)
     end
 
     RenderInfoHud = function(visible)
         if not visible then
-            for _, entry in parts do Show(entry, false) end
-            for i = 1, style.MaxLines do
-                Show(rows[i], false)
-                Show(vals[i], false)
-                Show(barsBg[i], false)
-                Show(barsFill[i], false)
-                Show(dividers[i], false)
-            end
-            for i = 1, #arrowLines do
-                Show(arrowLines[i].Left, false)
-                Show(arrowLines[i].Right, false)
+            if not hud.Visible then return end
+            hud.Visible = false
+            hud.Drag = nil
+            if hud.Created then
+                for i = 1, #parts do Show(parts[i], false) end
+                for i = 1, style.MaxLines do
+                    Show(rows[i], false)
+                    Show(vals[i], false)
+                    Show(barsBg[i], false)
+                    Show(barsFill[i], false)
+                    Show(dividers[i], false)
+                end
+                for i = 1, #arrowLines do
+                    Show(arrowLines[i].Left, false)
+                    Show(arrowLines[i].Right, false)
+                end
             end
             return
         end
+        EnsureHudDrawings()
+        HandleMouse()
+        if not hud.Visible then
+            hud.Visible = true
+            hud.Dirty = true
+        end
+        if not hud.Dirty then return end
+        hud.Dirty = false
+
         local lineCount, gaps = 0, 0
-        for _, line in hud.Lines do
-            if line.Gap then gaps += 1 else lineCount += 1 end
+        local linesList = hud.Lines
+        for i = 1, #linesList do
+            if linesList[i].Gap then gaps += 1 else lineCount += 1 end
         end
         lineCount = math.min(lineCount, style.MaxLines)
         local height = style.TitleHeight + 8 + lineCount * style.LineHeight + gaps * 10 + style.Padding
         hud.Height = height
-        Place(background, "Position", hud.X, hud.Y)
-        Place(background, "Size", hud.Width, height)
-        Place(border, "Position", hud.X, hud.Y)
-        Place(border, "Size", hud.Width, height)
-        Place(bar, "Position", hud.X, hud.Y)
-        Place(bar, "Size", hud.Width, style.TitleHeight)
-        Place(headerLine, "Position", hud.X + 1, hud.Y + style.TitleHeight)
-        Place(headerLine, "Size", hud.Width - 2, 1)
-        Place(title, "Position", hud.X + style.Padding, hud.Y + 7)
-        Place(grip1, "Position", hud.X + hud.Width - 6, hud.Y + height - 6)
-        Place(grip2, "Position", hud.X + hud.Width - 10, hud.Y + height - 6)
-        Place(grip3, "Position", hud.X + hud.Width - 6, hud.Y + height - 10)
-        for _, entry in parts do Show(entry, true) end
+        local hx, hy, hw = hud.X, hud.Y, hud.Width
+        Place(background, "Position", hx, hy)
+        Place(background, "Size", hw, height)
+        Place(border, "Position", hx, hy)
+        Place(border, "Size", hw, height)
+        Place(bar, "Position", hx, hy)
+        Place(bar, "Size", hw, style.TitleHeight)
+        Place(headerLine, "Position", hx + 1, hy + style.TitleHeight)
+        Place(headerLine, "Size", hw - 2, 1)
+        Place(title, "Position", hx + style.Padding, hy + 7)
+        Place(grip1, "Position", hx + hw - 6, hy + height - 6)
+        Place(grip2, "Position", hx + hw - 10, hy + height - 6)
+        Place(grip3, "Position", hx + hw - 6, hy + height - 10)
+        for i = 1, #parts do Show(parts[i], true) end
 
-        local innerW = hud.Width - style.Padding * 2
+        local innerW = hw - style.Padding * 2
         local maxChars = math.max(math.floor(innerW / style.CharWidth), 6)
-        local y = hud.Y + style.TitleHeight + 8
+        local y = hy + style.TitleHeight + 8
         local used, divUsed, arrowUsed = 0, 0, 0
-        for _, line in hud.Lines do
+        for i = 1, #linesList do
+            local line = linesList[i]
             if line.Gap then
                 if divUsed < style.MaxLines then
                     divUsed += 1
                     local d = dividers[divUsed]
-                    Place(d, "Position", hud.X + style.Padding, y + 4)
+                    Place(d, "Position", hx + style.Padding, y + 4)
                     Place(d, "Size", innerW, 1)
                     Show(d, true)
                 end
                 y += 10
             elseif used < style.MaxLines then
                 used += 1
-                local row = rows[used]
-                local val = vals[used]
-                local bg = barsBg[used]
-                local fill = barsFill[used]
+                local row, val, bg, fill = rows[used], vals[used], barsBg[used], barsFill[used]
                 local text = line.Text
                 local valText = line.Value
                 if line.GenRow then
-                    local vw = 0
+                    local vw = line.ValWidth or 0
                     if valText then
                         Set(val, "Text", valText)
                         Set(val, "Color", line.ValueColor or style.TextColor)
-                        vw = TextWidth(val, valText)
-                        Place(val, "Position", hud.X + hud.Width - style.Padding - vw, y)
+                        Place(val, "Position", hx + hw - style.Padding - vw, y)
                         Show(val, true)
                     else
                         Show(val, false)
@@ -2661,13 +2585,12 @@ do
                     if line.State == "Rising" then
                         local count = math.clamp(line.Repairers or 1, 1, 3)
                         arrowsW = count * 8 + 4
-                        local startX = hud.X + hud.Width - style.Padding - vw - arrowsW + 2
+                        local startX = hx + hw - style.Padding - vw - arrowsW + 2
                         for k = 1, count do
                             if arrowUsed < #arrowLines then
                                 arrowUsed += 1
                                 local al = arrowLines[arrowUsed]
-                                local ax = startX + (k - 1) * 8
-                                local ay = y + 6
+                                local ax, ay = startX + (k - 1) * 8, y + 6
                                 Place(al.Left, "From", ax, ay + 4)
                                 Place(al.Left, "To", ax + 3, ay)
                                 Set(al.Left, "Color", style.Working)
@@ -2680,8 +2603,7 @@ do
                         end
                     elseif line.State == "Falling" then
                         arrowsW = 12
-                        local ax = hud.X + hud.Width - style.Padding - vw - arrowsW + 2
-                        local ay = y + 6
+                        local ax, ay = hx + hw - style.Padding - vw - arrowsW + 2, y + 6
                         if arrowUsed < #arrowLines then
                             arrowUsed += 1
                             local al = arrowLines[arrowUsed]
@@ -2695,13 +2617,13 @@ do
                             Show(al.Right, true)
                         end
                     end
-                    local barX = hud.X + style.Padding + 24
+                    local barX = hx + style.Padding + 24
                     local barW = math.max(36, innerW - 24 - vw - arrowsW - 6)
                     local barY = y + 6
                     Place(bg, "Position", barX, barY)
                     Place(bg, "Size", barW, 5)
                     Show(bg, true)
-                    local fillW = math.floor(barW * line.Progress + .5)
+                    local fillW = math.floor(barW * line.Progress + 0.5)
                     if fillW > 0 then
                         Place(fill, "Position", barX, barY)
                         Place(fill, "Size", fillW, 5)
@@ -2711,10 +2633,10 @@ do
                         Show(fill, false)
                     end
                 elseif valText then
+                    local vw = line.ValWidth or 0
                     Set(val, "Text", valText)
                     Set(val, "Color", line.ValueColor or style.TextColor)
-                    local vw = TextWidth(val, valText)
-                    Place(val, "Position", hud.X + hud.Width - style.Padding - vw, y)
+                    Place(val, "Position", hx + hw - style.Padding - vw, y)
                     Show(val, true)
                     Show(bg, false)
                     Show(fill, false)
@@ -2726,7 +2648,7 @@ do
                     Show(fill, false)
                     if #text > maxChars then text = string.sub(text, 1, maxChars - 2) .. ".." end
                 end
-                Place(row, "Position", hud.X + style.Padding, y)
+                Place(row, "Position", hx + style.Padding, y)
                 Set(row, "Text", text)
                 Set(row, "Color", line.Color)
                 Show(row, true)
@@ -2747,50 +2669,34 @@ do
     end
 end
 
-local function PrintStats(now)
-    if now < stats.Next then return end
-    local elapsed = now - stats.Next + 5
-    if stats.Next > 0 then
-        print(string.format("[MatchaVD] loop %d/s (%.1f ms/s) | render %d/s (%.2f ms avg, %d lines, %d writes/s) | skill %d/s | %d window scans (%.0f ms max, first call blocks)",
-            stats.Loops / elapsed, stats.LoopTime * 1000 / elapsed, stats.Renders / elapsed,
-            if stats.Renders > 0 then stats.RenderTime * 1000 / stats.Renders else 0, stats.Lines, stats.Writes / elapsed,
-            stats.Skill / elapsed, stats.Scans, stats.ScanMax * 1000))
-    end
-    stats.Loops, stats.LoopTime, stats.Renders, stats.RenderTime, stats.Writes = 0, 0, 0, 0, 0
-    stats.Skill, stats.Scans, stats.ScanMax = 0, 0, 0
-    stats.Next = now + 5
-end
-
+-- Gift ESP (dirty-checked boxes/arrows, zero per-frame closures)
 local UpdateGifts, RenderGifts
-local giftRenderTick = 0
-
 do
     local gifts, marks = {}, {}
     local nextScan = 0
-    local scanInterval = .5
-    local giftMaxDistance = 1000
-    local giftMaxDistanceSq = giftMaxDistance * giftMaxDistance
+    local scanInterval = 0.5
+    local giftMaxDistanceSq = 1000 * 1000
     local bgColor = Color3.fromRGB(15, 15, 18)
     local giftMovingColor = Color3.fromRGB(255, 70, 70)
-    local giftFolder -- cached Folder instance under Christmas
+    local giftFolder
     local giftFolderCheckedAt = 0
+    local hadVisible = false
 
     local function IsGift(name)
         name = string.lower(name)
         return string.find(name, "gift", 1, true) and not string.find(name, "fake", 1, true) and not string.find(name, "emote", 1, true)
     end
 
-    -- position and half-height of a gift model: GiftHandle + MeshPart bounds
     local function GiftInfo(model)
         local handle = model:FindFirstChild("GiftHandle")
         local fallback
-        local halfH = .78
+        local halfH = 0.78
         for _, child in model:GetChildren() do
             local class = child.ClassName
             if class == "MeshPart" then
                 if not fallback then fallback = child end
                 local size = child.Size
-                if size then halfH = math.max(halfH, size.Y * .5 + .14) end
+                if size then halfH = math.max(halfH, size.Y * 0.5 + 0.14) end
             elseif not fallback and (class == "Part" or class == "UnionOperation") then
                 fallback = child
             end
@@ -2799,98 +2705,106 @@ do
         return part, part and part.Position, halfH
     end
 
-    -- Gifts live under map.Christmas.<folder containing "gift">. Cache the folder
-    -- and scan only its direct children instead of walking the whole workspace.
     local function FindGiftFolder(map)
         local christmas = map and map:FindFirstChild("Christmas")
         if not christmas then return nil end
         for _, child in christmas:GetChildren() do
-            if child.ClassName == "Folder" and IsGift(child.Name) then
-                return child
-            end
+            if child.ClassName == "Folder" and IsGift(child.Name) then return child end
         end
         return nil
     end
 
-    local function AddGift(found, address, part, position, origin, halfH, carried)
+    local function AddGift(found, address, part, position, ox, oy, oz, halfH, carried, now)
         if not position then return end
-        if origin then
-            local dx, dy, dz = position.X - origin.X, position.Y - origin.Y, position.Z - origin.Z
+        local px, py, pz = position.X, position.Y, position.Z
+        if ox then
+            local dx, dy, dz = px - ox, py - oy, pz - oz
             if dx * dx + dy * dy + dz * dz > giftMaxDistanceSq then return end
         end
         local prev = gifts[address]
         local movingUntil = prev and prev.MovingUntil or 0
+        local hh = halfH or 0.78
+        local topVec, botVec
         if prev then
-            local mx, my, mz = position.X - prev.X, position.Y - prev.Y, position.Z - prev.Z
-            if mx * mx + my * my + mz * mz > .0144 then movingUntil = tick() + .6 end
+            local mx, my, mz = px - prev.X, py - prev.Y, pz - prev.Z
+            if mx * mx + my * my + mz * mz > 0.0144 then
+                movingUntil = now + 0.6
+            elseif mx == 0 and my == 0 and mz == 0 and prev.HalfH == hh then
+                topVec, botVec = prev.TopVec, prev.BotVec
+            end
         end
         found[address] = {
             Part = part,
-            X = position.X, Y = position.Y, Z = position.Z,
-            HalfH = halfH or .78,
+            X = px, Y = py, Z = pz,
+            HalfH = hh,
+            TopVec = topVec or Vector3.new(px, py + hh, pz),
+            BotVec = botVec or Vector3.new(px, py - hh, pz),
             Carried = carried == true,
             MovingUntil = movingUntil,
         }
     end
 
+    local giftList = {}
     UpdateGifts = function(map, now)
         if now < nextScan then return end
         nextScan = now + scanInterval
         local origin = world.LocalRoot and world.LocalRoot.Position
         if not origin then
-            local camera = workspace.CurrentCamera
-            origin = camera and camera.CFrame.Position
+            local cam = workspace.CurrentCamera
+            origin = cam and cam.CFrame.Position
         end
-        -- refresh folder cache every ~2s (folder can be recreated between rounds)
-        if now - giftFolderCheckedAt > 2 then
+        local ox, oy, oz
+        if origin then ox, oy, oz = origin.X, origin.Y, origin.Z end
+        if now - giftFolderCheckedAt > 1.5 then
             giftFolderCheckedAt = now
-            local candidate = FindGiftFolder(map)
-            if candidate ~= giftFolder then
-                giftFolder = candidate
-            end
+            giftFolder = FindGiftFolder(map)
         end
-        local found = {}
+        local found, list = {}, {}
         if giftFolder then
-            for _, child in giftFolder:GetChildren() do
-                if child.ClassName == "Model" then
-                    if IsGift(child.Name) then
-                        local part, position, halfH = GiftInfo(child)
-                        AddGift(found, child.Address, part, position, origin, halfH, false)
-                    end
+            local kids = giftFolder:GetChildren()
+            for i = 1, #kids do
+                local child = kids[i]
+                if child.ClassName == "Model" and IsGift(child.Name) then
+                    local part, position, halfH = GiftInfo(child)
+                    AddGift(found, child.Address, part, position, ox, oy, oz, halfH, false, now)
                 end
             end
         end
-        -- also pick up gifts that were picked up / carried by players (they leave the folder)
-        for _, player in Players:GetPlayers() do
-            local character = player.Character
+        local plrs = Players:GetPlayers()
+        for p = 1, #plrs do
+            local character = plrs[p].Character
             if character then
-                for _, child in character:GetChildren() do
-                    if child.ClassName == "Model" and IsGift(child.Name) then
+                local kids = character:GetChildren()
+                for i = 1, #kids do
+                    local child = kids[i]
+                    local class = child.ClassName
+                    if class == "Model" and IsGift(child.Name) then
                         local part, position, halfH = GiftInfo(child)
-                        AddGift(found, child.Address, part, position, origin, halfH, true)
-                    elseif child.ClassName == "Tool" and IsGift(child.Name) then
+                        AddGift(found, child.Address, part, position, ox, oy, oz, halfH, true, now)
+                    elseif class == "Tool" and IsGift(child.Name) then
                         local handle = child:FindFirstChild("Handle")
-                        AddGift(found, child.Address, handle, handle and handle.Position, origin, .78, true)
+                        AddGift(found, child.Address, handle, handle and handle.Position, ox, oy, oz, 0.78, true, now)
                     end
                 end
             end
         end
-        gifts = found
-        local count = 0
-        for _ in found do count += 1 end
+        for _, g in pairs(found) do list[#list + 1] = g end
+        gifts, giftList = found, list
+        local count = #list
         world.GiftCount = count
+        if not bGiftESP then return end
         while #marks < count do
             local outline = Drawing.new("Square")
             outline.Thickness = 1
             outline.Filled = false
-            outline.Transparency = .35
+            outline.Transparency = 0.35
             outline.ZIndex = 10
             outline.Visible = false
             local corners = {}
             for c = 1, 8 do
                 local line = Drawing.new("Line")
                 line.Thickness = 1.6
-                line.Transparency = .95
+                line.Transparency = 0.95
                 line.ZIndex = 11
                 line.Visible = false
                 corners[c] = line
@@ -2899,7 +2813,7 @@ do
             local arrowBg = Drawing.new("Triangle")
             arrowBg.Filled = true
             arrowBg.Color = bgColor
-            arrowBg.Transparency = .85
+            arrowBg.Transparency = 0.85
             arrowBg.ZIndex = 12
             arrowBg.Visible = false
             local arrow = Drawing.new("Triangle")
@@ -2919,7 +2833,10 @@ do
             allDrawings[#allDrawings + 1] = arrowBg
             allDrawings[#allDrawings + 1] = arrow
             allDrawings[#allDrawings + 1] = label
-            marks[#marks + 1] = {Outline = outline, Corners = corners, ArrowBg = arrowBg, Arrow = arrow, Label = label, BoxVisible = false, DotVisible = false}
+            marks[#marks + 1] = {
+                Outline = outline, Corners = corners, ArrowBg = arrowBg, Arrow = arrow, Label = label,
+                BoxVisible = false, DotVisible = false, LabelVisible = false,
+            }
         end
     end
 
@@ -2933,7 +2850,8 @@ do
         if entry.BoxVisible == show then return end
         entry.BoxVisible = show
         entry.Outline.Visible = show
-        for _, line in entry.Corners do line.Visible = show end
+        local c = entry.Corners
+        for i = 1, 8 do c[i].Visible = show end
     end
 
     local function SetDotVisible(entry, show)
@@ -2949,72 +2867,73 @@ do
         entry.Label.Visible = show
     end
 
-    local giftKeyWasDown = false
-    local function PollGiftBind()
-        local window = uiWindow
-        if not window or window.Listening then giftKeyWasDown = false; return end
-        local key = window:get("vd_gift_kb")
-        local down = key ~= nil and key ~= 0 and isrbxactive() and iskeypressed(key) == true
-        if down and not giftKeyWasDown then
-            window:set("vd_gift", not window:get("vd_gift"))
+    RenderGifts = function(visible, now)
+        if not visible then
+            if not hadVisible then return end
+            hadVisible = false
+            for i = 1, #marks do
+                local entry = marks[i]
+                SetBoxVisible(entry, false)
+                SetDotVisible(entry, false)
+                SetLabelVisible(entry, false)
+            end
+            return
         end
-        giftKeyWasDown = down
-    end
-
-    RenderGifts = function(visible, skipDraw)
-        PollGiftBind()
-        if skipDraw then return end -- leave previous frame's drawings in place
+        hadVisible = true
         local used = 0
-        if visible then
-            local now = tick()
-            local centerX, centerY = frame.HalfWidth, frame.HalfHeight
-            local radiusX = math.max(40, centerX - 32)
-            local radiusY = math.max(40, centerY - 32)
-            for _, gift in gifts do
-                -- only carried gifts need a live position read every frame;
-                -- static ones are updated by the scanner every scanInterval
-                if gift.Carried and gift.Part then
-                    local ok, pos = pcall(function() return gift.Part.Position end)
-                    if ok and pos and math.abs(pos.X) < 1e6 and math.abs(pos.Y) < 1e6 and math.abs(pos.Z) < 1e6 then
-                        local mx, my, mz = pos.X - gift.X, pos.Y - gift.Y, pos.Z - gift.Z
-                        if mx * mx + my * my + mz * mz > .005 then
-                            gift.MovingUntil = now + .6
-                        end
+        local centerX, centerY = frame.HalfWidth, frame.HalfHeight
+        local radiusX, radiusY = math.max(40, centerX - 32), math.max(40, centerY - 32)
+        local fpx, fpy, fpz = frame.PX, frame.PY, frame.PZ
+        for g = 1, #giftList do
+            local gift = giftList[g]
+            local isMoving = gift.Carried or now <= (gift.MovingUntil or 0)
+            if isMoving and gift.Part then
+                local ok, pos = pcall(ReadPartPos, gift.Part)
+                if ok and pos and math.abs(pos.X) < 1e6 and math.abs(pos.Y) < 1e6 and math.abs(pos.Z) < 1e6 then
+                    local mx, my, mz = pos.X - gift.X, pos.Y - gift.Y, pos.Z - gift.Z
+                    if mx * mx + my * my + mz * mz > 0.0001 then
+                        if mx * mx + my * my + mz * mz > 0.005 then gift.MovingUntil = now + 0.6 end
                         gift.X, gift.Y, gift.Z = pos.X, pos.Y, pos.Z
+                        gift.TopVec = Vector3.new(pos.X, pos.Y + gift.HalfH, pos.Z)
+                        gift.BotVec = Vector3.new(pos.X, pos.Y - gift.HalfH, pos.Z)
                     end
                 end
-                local dx, dy, dz = gift.X - frame.PX, gift.Y - frame.PY, gift.Z - frame.PZ
-                local distSq = dx * dx + dy * dy + dz * dz
-                if distSq <= giftMaxDistanceSq then
-                    local entry = marks[used + 1]
-                    if not entry then break end
-                    used += 1
-                    local dist = math.floor(math.sqrt(distSq) + .5)
-                    local isMoving = gift.Carried or now <= (gift.MovingUntil or 0)
-                    local color = if isMoving then giftMovingColor else giftColor
-                    if entry.Color ~= color then
-                        entry.Color = color
-                        entry.Outline.Color = color
-                        for _, line in entry.Corners do line.Color = color end
-                        entry.Arrow.Color = color
-                        entry.Label.Color = color
-                    end
-                    local tx, ty = ProjectFast(gift.X, gift.Y + gift.HalfH, gift.Z)
-                    local bx2, by2 = ProjectFast(gift.X, gift.Y - gift.HalfH, gift.Z)
-                    if tx and bx2 then
-                        local cx = (tx + bx2) * .5
-                        local height = math.max(14, by2 - ty)
-                        local width = math.max(18, height * .64)
-                        local left = math.floor(cx - width * .5 + .5)
-                        local topY = math.floor(ty + .5)
-                        local wInt = math.floor(width + .5)
-                        local hInt = math.floor(height + .5)
-                        local right = left + wInt
-                        local bottomY = topY + hInt
-                        local arm = math.floor(math.clamp(math.min(wInt, hInt) * .26, 5, 18) + .5)
-
+            end
+            local dx, dy, dz = gift.X - fpx, gift.Y - fpy, gift.Z - fpz
+            local distSq = dx * dx + dy * dy + dz * dz
+            if distSq <= giftMaxDistanceSq then
+                local entry = marks[used + 1]
+                if not entry then break end
+                used += 1
+                local dist = math.floor(math.sqrt(distSq) + 0.5)
+                isMoving = gift.Carried or now <= (gift.MovingUntil or 0)
+                local color = if isMoving then giftMovingColor else giftColor
+                if entry.Color ~= color then
+                    entry.Color = color
+                    entry.Outline.Color = color
+                    local c = entry.Corners
+                    for i = 1, 8 do c[i].Color = color end
+                    entry.Arrow.Color = color
+                    entry.Label.Color = color
+                end
+                if entry.Dist ~= dist then
+                    entry.Dist = dist
+                    entry.Label.Text = "Gift " .. tostring(dist) .. "m"
+                end
+                local tx, ty = ProjectVec(gift.TopVec, gift.X, gift.Y + gift.HalfH, gift.Z)
+                local bx2, by2 = ProjectVec(gift.BotVec, gift.X, gift.Y - gift.HalfH, gift.Z)
+                if tx and bx2 and tx >= -80 and tx <= frame.Width + 80 and by2 >= -80 and ty <= frame.Height + 80 then
+                    local cx = (tx + bx2) * 0.5
+                    local height = math.max(14, by2 - ty)
+                    local width = math.max(18, height * 0.64)
+                    local left = cx - width * 0.5
+                    local topY = ty
+                    if not entry.BL or math.abs(entry.BL - left) > 0.01 or math.abs(entry.BT - topY) > 0.01 or math.abs(entry.BW - width) > 0.01 or math.abs(entry.BH - height) > 0.01 then
+                        entry.BL, entry.BT, entry.BW, entry.BH = left, topY, width, height
+                        local right, bottomY = left + width, topY + height
+                        local arm = math.clamp(math.min(width, height) * 0.26, 5, 18)
                         entry.Outline.Position = Vector2.new(left, topY)
-                        entry.Outline.Size = Vector2.new(wInt, hInt)
+                        entry.Outline.Size = Vector2.new(width, height)
                         local c = entry.Corners
                         SetCorner(c, 1, left, topY + arm, left, topY)
                         SetCorner(c, 2, left, topY, left + arm, topY)
@@ -3024,36 +2943,40 @@ do
                         SetCorner(c, 6, left, bottomY, left + arm, bottomY)
                         SetCorner(c, 7, right - arm, bottomY, right, bottomY)
                         SetCorner(c, 8, right, bottomY, right, bottomY - arm)
-                        entry.Label.Position = Vector2.new(math.floor(cx + .5), topY - 16)
-                        entry.Label.Text = string.format("Gift %dm", dist)
-                        SetBoxVisible(entry, true)
-                        SetDotVisible(entry, false)
-                        SetLabelVisible(entry, true)
-                    else
-                        -- off-screen gift: directional triangle arrow + "Gift Xm" label on the edge of the screen
-                        SetBoxVisible(entry, false)
-                        local sx = dx * frame.RX + dy * frame.RY + dz * frame.RZ
-                        local sy = -(dx * frame.UX + dy * frame.UY + dz * frame.UZ)
-                        if math.abs(sx) < .001 and math.abs(sy) < .001 then sy = 1 end
-                        local scale = math.min(radiusX / math.max(math.abs(sx), .001), radiusY / math.max(math.abs(sy), .001))
-                        local edgeX = centerX + sx * scale
-                        local edgeY = centerY + sy * scale
-                        local len = math.sqrt(sx * sx + sy * sy)
-                        local ux, uy = sx / len, sy / len
-                        local px, py = -uy, ux
-                        local tipX, tipY = edgeX + ux * 11, edgeY + uy * 11
-                        local baseX, baseY = edgeX - ux * 6, edgeY - uy * 6
-                        entry.ArrowBg.PointA = Vector2.new(math.floor(tipX + ux * 2 + .5), math.floor(tipY + uy * 2 + .5))
-                        entry.ArrowBg.PointB = Vector2.new(math.floor(baseX - ux * 1.5 + px * 9 + .5), math.floor(baseY - uy * 1.5 + py * 9 + .5))
-                        entry.ArrowBg.PointC = Vector2.new(math.floor(baseX - ux * 1.5 - px * 9 + .5), math.floor(baseY - uy * 1.5 - py * 9 + .5))
-                        entry.Arrow.PointA = Vector2.new(math.floor(tipX + .5), math.floor(tipY + .5))
-                        entry.Arrow.PointB = Vector2.new(math.floor(baseX + px * 7 + .5), math.floor(baseY + py * 7 + .5))
-                        entry.Arrow.PointC = Vector2.new(math.floor(baseX - px * 7 + .5), math.floor(baseY - py * 7 + .5))
-                        entry.Label.Position = Vector2.new(math.floor(edgeX - ux * 26 + .5), math.floor(edgeY - uy * 26 - 6 + .5))
-                        entry.Label.Text = string.format("Gift %dm", dist)
-                        SetDotVisible(entry, true)
-                        SetLabelVisible(entry, true)
+                        entry.Label.Position = Vector2.new(cx, topY - 16)
                     end
+                    SetBoxVisible(entry, true)
+                    SetDotVisible(entry, false)
+                    SetLabelVisible(entry, true)
+                elseif bGiftArrows then
+                    SetBoxVisible(entry, false)
+                    local sx = dx * frame.RX + dy * frame.RY + dz * frame.RZ
+                    local sy = -(dx * frame.UX + dy * frame.UY + dz * frame.UZ)
+                    if math.abs(sx) < 0.001 and math.abs(sy) < 0.001 then sy = 1 end
+                    local scale = math.min(radiusX / math.max(math.abs(sx), 0.001), radiusY / math.max(math.abs(sy), 0.001))
+                    local edgeX = centerX + sx * scale
+                    local edgeY = centerY + sy * scale
+                    local len = math.sqrt(sx * sx + sy * sy)
+                    local ux, uy = sx / len, sy / len
+                    local tipX, tipY = edgeX + ux * 11, edgeY + uy * 11
+                    if not entry.AX or math.abs(entry.AX - tipX) > 0.02 or math.abs(entry.AY - tipY) > 0.02 then
+                        entry.AX, entry.AY = tipX, tipY
+                        local px, py = -uy, ux
+                        local baseX, baseY = edgeX - ux * 6, edgeY - uy * 6
+                        entry.ArrowBg.PointA = Vector2.new(tipX + ux * 2, tipY + uy * 2)
+                        entry.ArrowBg.PointB = Vector2.new(baseX - ux * 1.5 + px * 9, baseY - uy * 1.5 + py * 9)
+                        entry.ArrowBg.PointC = Vector2.new(baseX - ux * 1.5 - px * 9, baseY - uy * 1.5 - py * 9)
+                        entry.Arrow.PointA = Vector2.new(tipX, tipY)
+                        entry.Arrow.PointB = Vector2.new(baseX + px * 7, baseY + py * 7)
+                        entry.Arrow.PointC = Vector2.new(baseX - px * 7, baseY - py * 7)
+                        entry.Label.Position = Vector2.new(edgeX - ux * 26, edgeY - uy * 26 - 6)
+                    end
+                    SetDotVisible(entry, true)
+                    SetLabelVisible(entry, true)
+                else
+                    SetBoxVisible(entry, false)
+                    SetDotVisible(entry, false)
+                    SetLabelVisible(entry, false)
                 end
             end
         end
@@ -3065,14 +2988,20 @@ do
         end
     end
 end
-world.Blind = {NextLookup = 0, Hidden = false, Enabled = false, Effects = {}}
+
+-- Hide flashlight blind
+world.Blind = {NextLookup = 0, NextStep = 0, Hidden = false, OverlayHidden = false, Enabled = false, Effects = {}}
 do
     local blind = world.Blind
     local postEffectEnabledOffset = 0xF0
 
     function blind.Restore()
-        if blind.Hidden and blind.Address and guard.SameServer() then memory_write("byte", blind.Address + visibleOffset, 1) end
-        if blind.OverlayHidden and blind.OverlayAddress and guard.SameServer() then memory_write("byte", blind.OverlayAddress + visibleOffset, 1) end
+        if blind.Hidden and blind.Address and guard.SameServer() then
+            memory_write("byte", blind.Address + visibleOffset, 1)
+        end
+        if blind.OverlayHidden and blind.OverlayAddress and guard.SameServer() then
+            memory_write("byte", blind.OverlayAddress + visibleOffset, 1)
+        end
         blind.Hidden = false
         blind.OverlayHidden = false
         table.clear(blind.Effects)
@@ -3080,33 +3009,33 @@ do
     _G.MatchaVDBlindRestore = blind.Restore
 
     local function Lookup(now)
-        blind.NextLookup = now + .5
-        local player = Players.LocalPlayer
-        local gui = player and player:FindFirstChild("PlayerGui")
+        blind.NextLookup = now + 0.5
+        local gui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
         local hud = gui and gui:FindFirstChild("Slasher")
         local container = hud and hud:FindFirstChild("Blind")
         local overlay = container and container:FindFirstChild("Overlay")
         local address = container and container.Address
-        if address ~= blind.Address then
-            blind.Address, blind.Hidden = address, false
-        end
+        if address ~= blind.Address then blind.Address, blind.Hidden = address, false end
         local overlayAddr = overlay and overlay.Address
-        if overlayAddr ~= blind.OverlayAddress then
-            blind.OverlayAddress, blind.OverlayHidden = overlayAddr, false
-        end
+        if overlayAddr ~= blind.OverlayAddress then blind.OverlayAddress, blind.OverlayHidden = overlayAddr, false end
         local cam = workspace.CurrentCamera
         if cam then
-            for _, name in {"FlashBlindBlur", "FlashBlindColor"} do
-                local eff = cam:FindFirstChild(name)
-                blind.Effects[name] = eff and eff.Address or nil
-            end
+            local e1 = cam:FindFirstChild("FlashBlindBlur")
+            local e2 = cam:FindFirstChild("FlashBlindColor")
+            blind.Effects[1] = e1 and e1.Address or nil
+            blind.Effects[2] = e2 and e2.Address or nil
         end
     end
 
     function blind.Step(now)
-        local enabled = world.Blind.Enabled and guard.SameServer()
-        if (blind.Hidden or blind.OverlayHidden or next(blind.Effects) ~= nil) and not enabled then blind.Restore() end
-        if not enabled then return end
+        if not blind.Enabled then
+            if blind.Hidden or blind.OverlayHidden or blind.Effects[1] or blind.Effects[2] then
+                blind.Restore()
+            end
+            return
+        end
+        if now < blind.NextStep then return end
+        blind.NextStep = now + 0.033
         if now >= blind.NextLookup then Lookup(now) end
         if blind.Address and memory_read("byte", blind.Address + visibleOffset) == 1 then
             memory_write("byte", blind.Address + visibleOffset, 0)
@@ -3116,283 +3045,223 @@ do
             memory_write("byte", blind.OverlayAddress + visibleOffset, 0)
             blind.OverlayHidden = true
         end
-        for _, addr in pairs(blind.Effects) do
-            if Valid(addr) and memory_read("byte", addr + postEffectEnabledOffset) == 1 then
+        for i = 1, 2 do
+            local addr = blind.Effects[i]
+            if addr and Valid(addr) and memory_read("byte", addr + postEffectEnabledOffset) == 1 then
                 memory_write("byte", addr + postEffectEnabledOffset, 0)
             end
         end
     end
 end
 
-VD.circleCos, VD.circleSin = {}, {}
-for i = 0, 35 do
-    local angle = i / 36 * math.pi * 2
-    VD.circleCos[i], VD.circleSin[i] = math.cos(angle), math.sin(angle)
-end
-
-function VD.DrawGroundCircle(cx, cy, cz, radius, color)
-    local firstX, firstY = ProjectFast(cx + radius, cy, cz)
-    local previousX, previousY = firstX, firstY
-    for i = 1, 36 do
-        local x, y
-        if i == 36 then
-            x, y = firstX, firstY
-        else
-            x, y = ProjectFast(cx + VD.circleCos[i] * radius, cy, cz + VD.circleSin[i] * radius)
-        end
-        if x and previousX then DrawLine(previousX, previousY, x, y, color) end
-        previousX, previousY = x, y
-    end
-end
-
-function VD.RenderParry()
-    local root = parry.LocalRoot
-    local mine = root and root.Position
-    if not mine or parry.Team ~= "Survivors" then return end
-    local attack = parry.Attack
-    local config = attack and attack.Config
-    local radius = if config and config.Length then config.Length + VD.localRadius else VD.parryTuning.Range
-    -- killer inside the circle (with prediction) or an attack animation running => red
-    local danger = attack ~= nil
-    local killerPosition = parry.KillerPosition
-    if killerPosition then
-        local velocity = parry.KillerVelocity
-        if velocity and VD.parryTuning.Prediction > 0 then killerPosition += velocity * VD.parryTuning.Prediction end
-        local dx, dz = killerPosition.X - mine.X, killerPosition.Z - mine.Z
-        if dx * dx + dz * dz <= radius * radius then danger = true end
-    end
-    local color = if danger then VD.parryAttackColor else VD.parryRangeColor
-    -- circle on the ground under YOU: the killer has to be inside it for the parry to fire
-    VD.DrawGroundCircle(mine.X, mine.Y - 3, mine.Z, radius, color)
-    if attack then
-        local x, y = Project(mine.X, mine.Y + 4, mine.Z)
-        if x then DrawText(x, y, "PARRY: " .. tostring(attack.Config.Name), VD.parryAttackColor) end
-    end
-end
+-- Master render loop (early-exit when idle, O(delta) drawing hide)
+local IsGiftActive
+local hadAnyVisuals = false
 local function Render()
-    local started = os.clock()
-    world.Blind.Step(tick())
+    local now = tick()
+    world.Blind.Step(now)
+
+    local scanning = vault.Scanning
+    local giftActive = not scanning and (if IsGiftActive then IsGiftActive() else bGiftESP)
+    local hudActive = not scanning and bInfoHud
+    local daggerActive = not scanning and (bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and world.KillerType == "Veil"))
+    local etaActive = not scanning and bGenRepairEta and world.HasRisingGen
+    local mapEntActive = not scanning and (bTrapESP or bZombieESP)
+    local any3D = not scanning and (bPalletESP or bWindowESP or bGeneratorESP or etaActive or mapEntActive or daggerActive or giftActive)
+
+    if not any3D and not hudActive then
+        if not hadAnyVisuals then return end
+        hadAnyVisuals = false
+        for i = 1, prevUsedTriangles do
+            local e = triangles[i]
+            if e.Visible then e.Visible = false; e.Object.Visible = false end
+        end
+        for i = 1, prevUsedLines do
+            local e = lines[i]
+            if e.Visible then e.Visible = false; e.Object.Visible = false end
+        end
+        for i = 1, prevUsedTexts do
+            local e = texts[i]
+            if e.Visible then e.Visible = false; e.Object.Visible = false end
+        end
+        prevUsedTriangles, prevUsedLines, prevUsedTexts = 0, 0, 0
+        RenderGifts(false, now)
+        RenderInfoHud(false)
+        return
+    end
+    hadAnyVisuals = true
+
     usedLines, usedTexts, usedTriangles = 0, 0, 0
-    UpdateCamera(tick())
-    if frame.Ready and not vault.Scanning then
-        if bPalletESP then
-            for _, entry in trackers.Pallets.Entries do
-                if not entry.Hidden then Highlight(entry.Pose, palletColor) end
+    if any3D then
+        UpdateCamera(now)
+        if frame.Ready then
+            if bPalletESP then
+                local plist = trackers.Pallets.List
+                for i = 1, #plist do
+                    local entry = plist[i]
+                    if not entry.Hidden then Highlight(entry.Pose, palletColor, false) end
+                end
             end
-        end
-        if bWindowESP then
-            for _, pose in windows do Highlight(pose, windowColor) end
-        end
-        if bGeneratorESP then
-            for _, entry in trackers.Generators.Entries do
-                local color = GeneratorColor(entry)
-                Highlight(entry.Pose, color, true)
-                if entry.Text ~= "" then DrawLabel(entry.Pose, entry.Text, color) end
+            if bWindowESP then
+                for i = 1, #windowList do
+                    Highlight(windowList[i], windowColor, false)
+                end
             end
-        end
-        if bGenRepairEta and world.LocalRoot then
-            local lp = world.LocalRoot.Position
-            if lp then
-                local best, bestDistSq = nil, 81
-                for _, entry in trackers.Generators.Entries do
-                    if not entry.Completed and entry.State == "Rising" and entry.Pose then
-                        local dx, dy, dz = entry.Pose.CX - lp.X, entry.Pose.CY - lp.Y, entry.Pose.CZ - lp.Z
-                        local d2 = dx * dx + dy * dy + dz * dz
-                        if d2 <= bestDistSq then
-                            best, bestDistSq = entry, d2
+            if bGeneratorESP then
+                local glist = trackers.Generators.List
+                for i = 1, #glist do
+                    local entry = glist[i]
+                    local color = GeneratorColor(entry)
+                    Highlight(entry.Pose, color, true)
+                    if entry.Text ~= "" then
+                        local sp, vis = WorldToScreen(entry.Pose.CenterVec)
+                        if vis then
+                            DrawText(sp.X, sp.Y, entry.Text, color)
                         end
                     end
                 end
-                if best then
-                    local label
-                    if best.EtaEnd then
-                        local s = math.max(1, math.ceil(best.EtaEnd - tick()))
-                        local etaStr = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
-                        label = string.format("Repair: %s (%s)", etaStr, best.Text ~= "" and best.Text or "?")
-                    else
-                        label = string.format("Repairing (%s)", best.Text ~= "" and best.Text or "?")
+            end
+            if etaActive and world.LocalRoot then
+                local lp = world.LocalRoot.Position
+                if lp then
+                    local lpx, lpy, lpz = lp.X, lp.Y, lp.Z
+                    local best, bestDistSq = nil, 81
+                    local glist = trackers.Generators.List
+                    for i = 1, #glist do
+                        local entry = glist[i]
+                        if not entry.Completed and entry.State == "Rising" and entry.Pose then
+                            local dx, dy, dz = entry.Pose.CX - lpx, entry.Pose.CY - lpy, entry.Pose.CZ - lpz
+                            local d2 = dx * dx + dy * dy + dz * dz
+                            if d2 <= bestDistSq then best, bestDistSq = entry, d2 end
+                        end
                     end
-                    DrawText(math.floor(frame.HalfWidth + .5), math.floor(frame.HalfHeight + 55), label, repairingColor)
+                    if best then
+                        local label
+                        if best.EtaEnd then
+                            local s = math.max(1, math.ceil(best.EtaEnd - now))
+                            local etaStr = if s >= 60 then string.format("%dm%02ds", math.floor(s / 60), s % 60) else (tostring(s) .. "s")
+                            label = string.format("Repair: %s (%s)", etaStr, best.Text ~= "" and best.Text or "?")
+                        else
+                            label = string.format("Repairing (%s)", best.Text ~= "" and best.Text or "?")
+                        end
+                        DrawText(frame.HalfWidth, frame.HalfHeight + 55, label, repairingColor)
+                    end
                 end
             end
-        end
-        RenderMapEntities()
-        if VD.bAutoParry or VD.bShowParryRange then VD.parryTuning.Poll() end
-        if VD.bShowParryRange then
-            local now = tick()
-            local active = VD.parryTuning.Active()
-            if VD.bSkillLog and now >= (parry.NextDiag or 0) then
-                parry.NextDiag = now + 3
-                print(string.format("[MatchaVD][parry circle] dagger=%s active=%s team=%s killer=%s killerPos=%s attack=%s bind=%s down=%s autoParry=%s",
-                    tostring(parry.HasDagger), tostring(active), tostring(parry.Team), tostring(parry.Killer ~= nil), tostring(parry.KillerPosition ~= nil), tostring(parry.Attack ~= nil), tostring(VD.parryTuning.Key()), tostring(VD.parryTuning.Down), tostring(VD.bAutoParry)))
-            end
-            if parry.HasDagger and active then VD.RenderParry() end
-            if parry.HasDagger and VD.parryTuning.Key() ~= nil then
-                DrawText(120, 320, "Auto parry: " .. (active and "ON" or "OFF"), active and VD.parryRangeColor or VD.parryAttackColor)
-            end
-        end
-        if bDaggerTrajectory or world.VeilAim.Enabled then RenderDaggerTrajectory() end
-    end
-    giftRenderTick += 1
-    local giftVisible = bGiftESP and frame.Ready and not vault.Scanning
-    RenderGifts(giftVisible, false)
-    RenderInfoHud(bInfoHud and not vault.Scanning)
-    if usedLines > wantedLines then wantedLines = usedLines end
-    if usedTexts > wantedTexts then wantedTexts = usedTexts end
-    if usedTriangles > wantedTriangles then wantedTriangles = usedTriangles end
-    for index = usedTriangles + 1, #triangles do
-        local entry = triangles[index]
-        if entry.Visible then
-            entry.Visible = false
-            entry.Object.Visible = false
+            if mapEntActive then RenderMapEntities() end
+            if daggerActive then RenderDaggerTrajectory(now) end
         end
     end
-    for index = usedLines + 1, #lines do
-        local entry = lines[index]
-        if entry.Visible then
-            entry.Visible = false
-            entry.Object.Visible = false
-        end
+
+    RenderGifts(giftActive and frame.Ready, now)
+    RenderInfoHud(hudActive)
+
+    for index = usedTriangles + 1, prevUsedTriangles do
+        local e = triangles[index]
+        if e.Visible then e.Visible = false; e.Object.Visible = false end
     end
-    for index = usedTexts + 1, #texts do
-        local entry = texts[index]
-        if entry.Visible then
-            entry.Visible = false
-            entry.Object.Visible = false
-        end
+    for index = usedLines + 1, prevUsedLines do
+        local e = lines[index]
+        if e.Visible then e.Visible = false; e.Object.Visible = false end
     end
-    if bDebugStats then
-        stats.Renders += 1
-        stats.Lines = usedLines
-        stats.RenderTime += os.clock() - started
+    for index = usedTexts + 1, prevUsedTexts do
+        local e = texts[index]
+        if e.Visible then e.Visible = false; e.Object.Visible = false end
     end
+    prevUsedTriangles, prevUsedLines, prevUsedTexts = usedTriangles, usedLines, usedTexts
 end
 
-AddJob("Main", false, function()
-    local map, mapAddress, generatorFolder
-    local nextMapCheck, nextWindowScan = 0, 0
-    local windowCount, stableScans = -1, 0
-    local restorePending = false
-    local function RestartWindows(now)
-        windows, nextWindowScan, windowCount, stableScans = {}, now + 2, -1, 0
-        windowPaths.Parents = {}
-        restorePending = windowPaths.Saved ~= nil
-    end
-    for _, tracker in trackers do ResetTracker(tracker) end
+-- Main collector loop (10 Hz, non-blocking, instant round-end cleanup)
+local SyncUI
+SpawnLoop("Main", function()
+    local map, mapAddress
+    local nextMapCheck = 0
+    local mapWasEmpty = true
+
+    ResetAllMapTrackers(0, true)
     local paused = false
+
     while Running() do
         if not isrbxactive() then
             paused = true
-            Sleep(.5)
+            task.wait(0.5)
         else
             local now = tick()
-            local started = os.clock()
             if paused then
                 paused = false
                 nextMapCheck, world.NextRefresh = 0, 0
             end
-            GrowLines()
-            GrowTexts()
-            GrowTriangles()
+            if SyncUI then SyncUI() end
             if now >= world.NextRefresh then
                 world.NextRefresh = NextSlot(now, 0)
                 RefreshWorld(now)
                 now = tick()
             end
             if now >= nextMapCheck then
-                nextMapCheck = now + 2
+                nextMapCheck = now + 1
                 map = workspace:FindFirstChild("Map")
                 local address = map and map.Address
+                local isEmpty = not map or (#map:GetChildren() == 0)
                 world.MapAddress = address
-                if address ~= mapAddress then
+                if address ~= mapAddress or (isEmpty and not mapWasEmpty) then
                     mapAddress = address
-                    RestartWindows(now)
-                    for _, tracker in trackers do ResetTracker(tracker) end
+                    world.HasRisingGen = false
+                    ResetAllMapTrackers(now, true)
+                elseif not isEmpty and mapWasEmpty then
+                    ResetAllMapTrackers(now, false)
                 end
+                mapWasEmpty = isEmpty
             end
-            UpdateTracker(trackers.Generators, map, now)
-            if bGeneratorESP or bInfoHud or bGenRepairEta then UpdateGenerators(tick()) end
-            if trackers.Generators.Address ~= generatorFolder then
-                generatorFolder = trackers.Generators.Address
-                RestartWindows(tick())
-            end
-            if bPalletESP then
-                UpdateTracker(trackers.Pallets, map, now)
-                UpdatePallets(tick())
-            end
-            if bAutoCrouch then UpdateAutoCrouch(tick()) else ReleaseCrouch() end
-            if bZombieESP then UpdateZombiePositions() end
-            if bGiftESP or bInfoHud then UpdateGifts(map, tick()) end
-            if bInfoHud then UpdateInfoHud(tick()) end
-            if bWindowESP and map and restorePending then
-                restorePending = false
-                if RestoreWindows(map) then
-                    stableScans = windowStableScans
-                else
-                    windows, windowPaths.Parents = {}, {}
+            if not mapWasEmpty and map then
+                StepTrackersAndWindows(map, now)
+                if bGiftESP or bInfoHud then
+                    UpdateGifts(map, tick())
                 end
+            elseif bGiftESP or bInfoHud then
+                world.GiftCount = 0
             end
-            if bWindowESP and map and stableScans < windowStableScans and tick() >= nextWindowScan then
-                local count = ScanWindows(map)
-                if count and count >= minimumWindows and count == windowCount then
-                    stableScans += 1
-                    if stableScans >= windowStableScans then SaveWindowPaths() end
-                else
-                    stableScans = 0
-                end
-                windowCount = count or windowCount
-                nextWindowScan = tick() + windowScanInterval
+            if bInfoHud then
+                UpdateInfoHud(tick())
             end
-            if bDebugStats then
-                stats.Loops += 1
-                stats.LoopTime += os.clock() - started
-                PrintStats(tick())
-            end
-            Sleep(loopInterval)
+            task.wait(0.1)
         end
     end
 end)
 
-AddJob("Skill check", true, function()
-    local player = game:GetService("Players").LocalPlayer
+-- Auto Skill Check (RenderStepped-driven, zero task.wait jitter, instant response)
+do
     local version = tostring(getrbxversion())
     local saved = _G.MatchaVDSkillLayout
-    local expectedVisible = tonumber(O.GuiObject and O.GuiObject.Visible) or visibleOffset
-    local layout = saved and saved.Version == version and saved.Visible == expectedVisible and saved or nil
+    local layout = saved and saved.Version == version and saved.Visible == visibleOffset and saved or nil
     if saved and not layout then _G.MatchaVDSkillLayout = nil end
-    -- (hardcoded layouts removed: they were wrong for newer builds; detection below finds the right one)
+
     local visibleOffsetUsed = layout and layout.Visible
     local guiRotationOffset = layout and layout.Rotation
-    local candidates = {}
-    do
-        local added = {}
-        for _, visible in {expectedVisible, visibleOffset} do
-            if not added[visible] then
-                added[visible] = true
-                candidates[#candidates + 1] = {Visible = visible, Rotation = visible - 0x19, Rises = 0}
-                candidates[#candidates + 1] = {Visible = visible, Rotation = 0xD0, Rises = 0}
-            end
-        end
-    end
+    local candidates = {
+        {Visible = visibleOffset, Rotation = visibleOffset - 0x19, Rises = 0},
+        {Visible = visibleOffset, Rotation = 0xD0, Rises = 0},
+    }
     local check, line, goal, trapPerfect, trapGoal
-    local movedDt, skillPressed
-    local nextFind = 0
+    local movedDt, nextFind = 0, 0
     local pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, nil, 0, 0, 0, nil
+    local scan, nextScan, scanStartedFor = nil, 0, nil
+    local speedSamples, lastDir, lastStepAt, pendingDelay = {}, 0, 0, nil
+    local fireAt, releaseAt = nil, nil
+    local wasEnabled = false
 
-    local function Angle(value)
-        return value % 360
-    end
+    local function Angle(value) return value % 360 end
 
     local function DetectLayout()
         local anyVisible = false
-        for _, candidate in candidates do
+        for i = 1, #candidates do
+            local candidate = candidates[i]
             if memory_read("byte", check.Address + candidate.Visible) == 1 then
                 anyVisible = true
                 local needle = memory_read("float", line.Address + candidate.Rotation)
                 local rise = candidate.Last and needle and Angle(needle - candidate.Last)
                 if rise == 0 then
-                    -- same Roblox frame read twice (e.g. <60 FPS): keep current Rises count
-                elseif rise and ((rise >= .2 and rise <= 100) or (rise >= 260 and rise <= 359.8)) then
+                    -- same frame read twice
+                elseif rise and ((rise >= 0.2 and rise <= 100) or (rise >= 260 and rise <= 359.8)) then
                     candidate.Rises += 1
                 else
                     candidate.Rises = 0
@@ -3402,7 +3271,6 @@ AddJob("Skill check", true, function()
                     visibleOffsetUsed, guiRotationOffset = candidate.Visible, candidate.Rotation
                     _G.MatchaVDSkillLayout = {Version = version, Visible = visibleOffsetUsed, Rotation = guiRotationOffset}
                     lastNeedle = needle
-                    print(string.format("[MatchaVD] skill check offsets: visible 0x%X, rotation 0x%X", visibleOffsetUsed, guiRotationOffset))
                     return true
                 end
             else
@@ -3414,14 +3282,13 @@ AddJob("Skill check", true, function()
 
     local function Find()
         local oldCheck, oldLine, oldGoal = check, line, goal
-        local gui = player:FindFirstChild("PlayerGui")
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
         gui = gui and gui:FindFirstChild("SkillCheckPromptGui")
         check = gui and gui:FindFirstChild("Check")
         line = check and check:FindFirstChild("Line")
         goal = check and check:FindFirstChild("Goal")
         trapPerfect = check and check:FindFirstChild("TrapPerfect")
         trapGoal = check and check:FindFirstChild("TrapGoal")
-        -- The game recreates the skill check GUI after some checks: drop stale state
         if (oldCheck and (not check or check.Address ~= oldCheck.Address))
             or (oldLine and (not line or line.Address ~= oldLine.Address))
             or (oldGoal and (not goal or goal.Address ~= oldGoal.Address)) then
@@ -3429,11 +3296,12 @@ AddJob("Skill check", true, function()
         end
     end
 
+    local function Shown(object)
+        if visibleOffsetUsed then return memory_read("byte", object.Address + visibleOffsetUsed) == 1 end
+        return math.abs(memory_read("float", object.Address + guiRotationOffset) or 0) >= 1
+    end
+
     local function ZoneStart()
-        local function Shown(object)
-            if visibleOffsetUsed then return memory_read("byte", object.Address + visibleOffsetUsed) == 1 end
-            return math.abs(memory_read("float", object.Address + guiRotationOffset) or 0) >= 1
-        end
         local goalRotation = memory_read("float", goal.Address + guiRotationOffset)
         if Shown(goal) or math.abs(goalRotation) >= 1 then return goalRotation end
         if trapPerfect and Shown(trapPerfect) then
@@ -3445,29 +3313,30 @@ AddJob("Skill check", true, function()
         return nil
     end
 
-    -- Fallback for clients whose offsets differ: find the Rotation float by watching Line/Goal memory
-    local scan, nextScan, scanStartedFor = nil, 0, nil
     local function ScanRotation()
         if scanStartedFor ~= line.Address then
             scan, scanStartedFor = {}, line.Address
             for offset = 0, 0x800, 4 do
-                local l, g = memory_read("float", line.Address + offset), memory_read("float", goal.Address + offset)
+                local l = memory_read("float", line.Address + offset)
+                local g = memory_read("float", goal.Address + offset)
                 if l and g and l == l and g == g and math.abs(l) <= 380 and math.abs(g) <= 380 then
                     scan[offset] = {Line = l, Goal = g, Hits = 0, Bad = 0, Min = l, Max = l}
                 end
             end
             return false
         end
-        for offset, data in scan do
-            local l, g = memory_read("float", line.Address + offset), memory_read("float", goal.Address + offset)
+        for offset, data in pairs(scan) do
+            local l = memory_read("float", line.Address + offset)
+            local g = memory_read("float", goal.Address + offset)
             if not (l and g and l == l and g == g and math.abs(l) <= 380 and math.abs(g) <= 380) then
                 scan[offset] = nil
             else
                 local delta = Angle(l - data.Line + 180) - 180
-                if math.abs(delta) > .001 and math.abs(delta) <= 100 then
-                    if math.abs(g - data.Goal) < .05 then
+                if math.abs(delta) > 0.001 and math.abs(delta) <= 100 then
+                    if math.abs(g - data.Goal) < 0.05 then
                         data.Hits += 1
-                        data.Min, data.Max = math.min(data.Min, l), math.max(data.Max, l)
+                        if l < data.Min then data.Min = l end
+                        if l > data.Max then data.Max = l end
                     else
                         data.Bad += 1
                         if data.Bad >= 3 and data.Bad > data.Hits then scan[offset] = nil end
@@ -3477,9 +3346,7 @@ AddJob("Skill check", true, function()
                 if scan[offset] and data.Hits >= 8 and data.Max - data.Min > 1.05 then
                     visibleOffsetUsed, guiRotationOffset = nil, offset
                     _G.MatchaVDSkillLayout = {Version = version, Rotation = offset}
-                    lastNeedle = nil
-                    scan, scanStartedFor = nil, nil
-                    print(string.format("[MatchaVD] skill check rotation found by memory scan: 0x%X (no visible flag)", offset))
+                    lastNeedle, scan, scanStartedFor = nil, nil, nil
                     return true
                 end
             end
@@ -3487,51 +3354,57 @@ AddJob("Skill check", true, function()
         return false
     end
 
-    local speedSamples, lastDir, pressToken, lastStepAt, stepInterval, pendingDelay = {}, 0, 0, 0, 0.05, nil
-    local function PressSpace(needle, zone, diff, speed, finalDelay)
-        VD.SkillLog("PRESS needle=%.1f goal=%.1f diff=%.1f speed=%.0f deg/s delay=%.3fs", needle, zone, diff, speed, finalDelay)
-        VD.SkillHistoryCount = (VD.SkillHistoryCount or 0) + 1
-        table.insert(VD.SkillHistory, 1, string.format("#%d  %.0f deg  delay %dms", VD.SkillHistoryCount, diff, math.floor(finalDelay * 1000 + .5)))
-        if #VD.SkillHistory > 4 then table.remove(VD.SkillHistory, 5) end
-        skillPressed = {Time = tick(), Diff = diff, Goal = zone}
-        pressToken += 1
-        local token = pressToken
-        task.spawn(function()
-            if finalDelay > 0 then task.wait(finalDelay) end
-            if not Running() or not bAutoSkillCheck then return end
-            pcall(setrobloxinput, true)
-            keyrelease(0x20)
-            keypress(0x20)
-            task.wait(0.012)
-            if pressToken == token then keyrelease(0x20) end
-        end)
+    local function FireSpaceNow(now)
+        pcall(setrobloxinput, true)
+        keypress(0x20)
+        releaseAt = now + 0.015
     end
 
-    local function StepSkillCheck()
-        if not Running() then return end
+    local function SchedulePress(now, finalDelay)
+        if finalDelay <= 0 then
+            FireSpaceNow(now)
+        else
+            fireAt = now + finalDelay
+        end
+    end
+
+    connections[#connections + 1] = RunService.RenderStepped:Connect(function()
         local now = tick()
-        if now - lastStepAt < stepInterval then return end
-        local dt = now - lastStepAt
-        lastStepAt = now
-        if not bAutoSkillCheck or not isrbxactive() then
-            check, line, goal, trapPerfect, trapGoal, nextFind = nil, nil, nil, nil, nil, 0
-            pressed, lastNeedle, lastGoal, step, lastDir = false, nil, 0, 0, 0
-            stepInterval = 0.25
-            table.clear(speedSamples)
+        if releaseAt and now >= releaseAt then
+            releaseAt = nil
+            keyrelease(0x20)
+        end
+        if fireAt and now >= fireAt then
+            fireAt = nil
+            if Running() and bAutoSkillCheck then
+                FireSpaceNow(now)
+            end
+        end
+        if not bAutoSkillCheck then
+            if wasEnabled then
+                wasEnabled = false
+                check, line, goal, trapPerfect, trapGoal, nextFind = nil, nil, nil, nil, nil, 0
+                pressed, lastNeedle, lastGoal, step, lastDir, pendingDelay = false, nil, 0, 0, 0, nil
+                fireAt = nil
+                table.clear(speedSamples)
+            end
             return
         end
-        stepInterval = (lastNeedle ~= nil) and 0.008 or 0.05
+        wasEnabled = true
+        if not Running() or not isrbxactive() then return end
+
+        local dt = now - lastStepAt
+        if lastNeedle == nil and not (check and line and goal) and dt < 0.05 then return end
+        lastStepAt = now
+
         if now >= nextFind then
-            nextFind = now + (lastNeedle == nil and .1 or .2)
+            nextFind = now + (if lastNeedle == nil then 0.05 else 0.2)
             Find()
         end
         if check and line and goal and not guiRotationOffset then
-            if DetectLayout() then
-                stats.Skill += 1
-                return
-            end
+            if DetectLayout() then return end
             if now >= nextScan then
-                nextScan = now + .05
+                nextScan = now + 0.08
                 ScanRotation()
             end
         elseif check and line and goal then
@@ -3544,28 +3417,24 @@ AddJob("Skill check", true, function()
             if visibleOffsetUsed then
                 visibleNow = memory_read("byte", check.Address + visibleOffsetUsed) == 1
             else
-                -- no visible flag known: the check counts as shown while the needle is moving
-                visibleNow = needle ~= 0 and now - movedAt <= .35
+                visibleNow = needle ~= 0 and now - movedAt <= 0.35
             end
-            if visibleNow then stepInterval = 0.008 end
             if visibleOffsetUsed and visibleNow and needle ~= 0 and now - movedAt > 2.5 then
-                -- visible with non-zero needle frozen for >2.5s: saved layout is stale, re-detect
                 _G.MatchaVDSkillLayout = nil
                 visibleOffsetUsed, guiRotationOffset = nil, nil
-                for _, candidate in candidates do candidate.Rises, candidate.Last = 0, nil end
-                pressed, lastNeedle, step, lastDir, movedAt, seenNeedle, pendingDelay = false, nil, 0, 0, now, nil, nil
+                for i = 1, #candidates do candidates[i].Rises, candidates[i].Last = 0, nil end
+                pressed, lastNeedle, step, lastDir, movedAt, seenNeedle, pendingDelay, fireAt = false, nil, 0, 0, now, nil, nil, nil
                 table.clear(speedSamples)
             elseif visibleNow and now - movedAt <= 1.5 then
                 local zone = ZoneStart()
-                -- signed delta: King's Scourge checks may spin the needle backwards
                 local delta = lastNeedle ~= nil and (Angle(needle - lastNeedle + 180) - 180) or 0
                 if lastNeedle == nil or math.abs(delta) > 100 or (zone and math.abs(Angle(zone - lastGoal + 180) - 180) > 1) then
-                    pressed, step, lastDir, pendingDelay = false, 0, 0, nil
+                    pressed, step, lastDir, pendingDelay, fireAt = false, 0, 0, nil, nil
                     table.clear(speedSamples)
                 elseif delta ~= 0 then
                     step = delta
                     lastDir = if delta > 0 then 1 else -1
-                    local frameDt = (dt and dt > 0 and dt < .25) and dt or (movedDt and movedDt > 0 and movedDt < .25 and movedDt) or (1 / 60)
+                    local frameDt = (dt > 0 and dt < 0.25) and dt or (movedDt > 0 and movedDt < 0.25 and movedDt) or (1 / 60)
                     speedSamples[#speedSamples + 1] = delta / frameDt
                     if #speedSamples > 5 then table.remove(speedSamples, 1) end
                 end
@@ -3579,90 +3448,65 @@ AddJob("Skill check", true, function()
                 local diff = zone and Angle(needle - zone)
                 if zone and not pressed then
                     if pendingDelay == nil then
-                        pendingDelay = VD.bSkillRandomDelay and (math.random(15, 50) / 1000) or (VD.bSkillFixedDelay or 0)
+                        pendingDelay = if bSkillRandomDelay then (math.random(15, 50) * 0.001) else bSkillFixedDelay
                     end
-                    local effectiveSpeed = (avgSpeed ~= 0) and math.clamp(math.abs(avgSpeed), 200, 320) or 280
+                    local effectiveSpeed = if avgSpeed ~= 0 then math.clamp(math.abs(avgSpeed), 200, 320) else 280
                     local delayLead = math.clamp(effectiveSpeed * pendingDelay, 0, 15)
                     if lastDir > 0 then
-                        -- Press with delay compensation targeting 111° (inside Great 102–116°)
-                        -- so slight early wakeups don't land 1ms before 102°
-                        local lookahead = math.clamp(step * 0.35, 0, 6)
-                        if (diff + lookahead + delayLead >= 111 and diff <= 116) or (diff >= 103 and diff <= 159) then
+                        local lookahead = math.clamp(step * 0.5, 0, 4)
+                        if (diff + lookahead + delayLead >= 109 and diff <= 116) or (diff >= 103 and diff <= 159) then
                             pressed = true
-                            PressSpace(needle, zone, diff, avgSpeed, pendingDelay)
+                            SchedulePress(now, pendingDelay)
                         end
                     elseif lastDir < 0 then
-                        -- Reverse check (King's Scourge): trigger early enough to compensate pendingDelay before <102° miss
-                        local lookahead = math.clamp(step * 0.5, -8, 0)
+                        local lookahead = math.clamp(step * 0.5, -6, 0)
                         if (diff + lookahead - delayLead <= 109 and diff >= 102) or (diff >= 100 and diff <= 111) then
                             pressed = true
-                            PressSpace(needle, zone, diff, avgSpeed, pendingDelay)
+                            SchedulePress(now, pendingDelay)
                         end
                     end
                 end
             else
-                if skillPressed then
-                    VD.SkillLog("check ended, last needle=%.1f (pressed at diff %.1f, goal %.1f)", needle or 0, skillPressed.Diff, skillPressed.Goal)
-                    skillPressed = nil
-                elseif lastNeedle ~= nil and visibleNow == false then
-                    VD.SkillLog("MISSED: check ended without press, last needle=%.1f goal=%.1f", lastNeedle, lastGoal)
-                end
                 pressed, lastNeedle, step, lastDir = false, nil, 0, 0
                 table.clear(speedSamples)
                 if not visibleNow and visibleOffsetUsed then DetectLayout() end
             end
         end
-        stats.Skill += 1
-    end
+    end)
+end
 
-    local conn = RunService.Heartbeat:Connect(StepSkillCheck)
-    while Running() do Sleep(.25) end
-    if conn then conn:Disconnect() end
-end)
-
-AddJob("Crouch", true, function()
-    if not activeAnimationsOffset or not trackAnimationOffset or not animationIdOffset then
-        print("[MatchaVD] missing animation offsets, auto crouch off")
-        return
-    end
-    local lastParryAt = 0
-    local conn = RunService.Heartbeat:Connect(function()
-        if not Running() then return end
-        local now = tick()
-        if not (VD.bAutoParry or bAutoCrouch or VD.bShowParryRange) or not isrbxactive() then
-            if parry.Killer or parry.Attack or parry.Crouch or #parry.History > 0 then
-                parry.Attack, parry.Crouch, parry.KillerPosition, parry.Killer, parry.LocalRoot, parry.NextRefresh = nil, nil, nil, nil, nil, 0
-                table.clear(parry.History)
-            end
+-- Dagger Aim updater (Heartbeat-driven ~60 Hz when active, zero jitter, instant return when off)
+if activeAnimationsOffset and trackAnimationOffset and animationIdOffset then
+    local lastDaggerStep = 0
+    local daggerPaused = true
+    local daggerInterval = 1 / 60
+    connections[#connections + 1] = RunService.Heartbeat:Connect(function()
+        if not (bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and world.KillerType == "Veil")) then
+            daggerPaused = true
             return
         end
-        if now - lastParryAt < 1 / 60 then return end
-        lastParryAt = now
-        UpdateParry(now)
-    end)
-    while Running() do Sleep(.25) end
-    if conn then conn:Disconnect() end
-end)
-
-AddJob("Dagger aim", true, function()
-    if not activeAnimationsOffset or not trackAnimationOffset or not animationIdOffset then return end
-    local paused = false
-    while Running() do
-        if not (bDaggerTrajectory or world.VeilAim.Enabled) or not isrbxactive() then
-            paused = true
-            Sleep(.5)
-        else
-            local active = UpdateDaggerAim(tick(), paused)
-            paused = false
-            if active then Sleep(1 / 60) else Sleep(.25) end
+        if not Running() or not isrbxactive() then
+            daggerPaused = true
+            return
         end
-    end
-end)
+        local now = tick()
+        if now - lastDaggerStep < daggerInterval then return end
+        lastDaggerStep = now
+        local active = UpdateDaggerAim(now, daggerPaused)
+        daggerPaused = false
+        daggerInterval = if active then (1 / 60) else 0.2
+    end)
+end
 
+-- Fast Vault (GC scanner, lazy popup drawing)
 do
     local keys = {"DISTANCE", "REPEAT_DISTANCE", "DOT", "MIN_SPEED", "ARRIVE_GRACE", "SIDESTEP_TIME"}
-    local gameDefaults = {DISTANCE = 3.5, REPEAT_DISTANCE = 4, DOT = .7071067811865476, MIN_SPEED = 12.5, ARRIVE_GRACE = .12, SIDESTEP_TIME = .25}
+    local gameDefaults = {DISTANCE = 3.5, REPEAT_DISTANCE = 4, DOT = 0.7071067811865476, MIN_SPEED = 12.5, ARRIVE_GRACE = 0.12, SIDESTEP_TIME = 0.25}
     local fastPreset = {ARRIVE_GRACE = 1, SIDESTEP_TIME = 5}
+    local tolerance = 0.006
+    local clusterSpan = 0x400
+    local saveFolder = "AndrisMatchaVD"
+    local saveFile = saveFolder .. "/vault_scan.json"
 
     local function FastValues()
         fastPreset.DISTANCE = vault.Distance
@@ -3671,10 +3515,6 @@ do
         fastPreset.MIN_SPEED = if vault.Speed > 0 then vault.Speed else -1
         return fastPreset
     end
-    local checkInterval = .5
-    local tolerance = .006
-    local clusterSpan = 0x400
-
 
     local function Matches(value, target)
         value = tonumber(value)
@@ -3685,18 +3525,20 @@ do
         table.sort(numeric, function(a, b) return a.Addr < b.Addr end)
         for first = 1, #numeric do
             local picked, count = {}, 0
+            local baseAddr = numeric[first].Addr
             for index = first, #numeric do
                 local entry = numeric[index]
-                if entry.Addr - numeric[first].Addr > clusterSpan then break end
-                if not picked[entry.Entry.key] then
-                    picked[entry.Entry.key] = entry.Entry
+                if entry.Addr - baseAddr > clusterSpan then break end
+                local k = entry.Entry.key
+                if not picked[k] then
+                    picked[k] = entry.Entry
                     count += 1
                 end
             end
             if count == #keys then
                 local entries = {}
-                for _, key in keys do entries[#entries + 1] = picked[key] end
-                return entries, "grouped"
+                for i = 1, #keys do entries[i] = picked[keys[i]] end
+                return entries
             end
         end
         return nil
@@ -3704,69 +3546,56 @@ do
 
     local function Scan(desired)
         local ok, result = pcall(getgc, keys)
-        if not ok or type(result) ~= "table" then
-            print("[MatchaVD] fast vault: getgc failed: " .. tostring(result))
-            return nil
-        end
+        if not ok or type(result) ~= "table" then return nil end
         local numeric = {}
-        for _, entry in result do
+        for i = 1, #result do
+            local entry = result[i]
             local addr = tonumber(entry.addr)
             if entry.type == "number" and addr then numeric[#numeric + 1] = {Entry = entry, Addr = addr} end
         end
-        local entries, how = Cluster(numeric)
+        local entries = Cluster(numeric)
         if not entries then
             local applied = _G.MatchaVDVaultApplied or {}
-            entries, how = {}, "by value"
-            for _, item in numeric do
-                local entry = item.Entry
+            entries = {}
+            for i = 1, #numeric do
+                local entry = numeric[i].Entry
                 local key = entry.key
                 if Matches(entry.value, gameDefaults[key]) or Matches(entry.value, desired[key]) or Matches(entry.value, applied[key]) then
                     entries[#entries + 1] = entry
                 end
             end
         end
-        local found = {}
-        for _, entry in entries do found[entry.key] = (found[entry.key] or 0) + 1 end
-        local summary = {}
-        for _, key in keys do summary[#summary + 1] = key .. " x" .. (found[key] or 0) end
-        local distinct = 0
-        for _, key in keys do
-            if found[key] then distinct += 1 end
+        local found, distinct = {}, 0
+        for i = 1, #entries do
+            local k = entries[i].key
+            if not found[k] then found[k] = true; distinct += 1 end
         end
-        local success = distinct == #keys and #entries >= #keys
-        if not success then print(string.format("[MatchaVD] fast vault scan failed (%s, %d of %d entries): %s", how, #entries, #result, table.concat(summary, ", "))) end
-        return if success then entries else nil
+        return if distinct == #keys and #entries >= #keys then entries else nil
     end
 
     local function Apply(entries, values)
         if not guard.SameServer() then return false end
-        local ok, err = pcall(applygc, entries, values)
-        if not ok then
-            print("[MatchaVD] fast vault: applygc failed: " .. tostring(err))
-            return false
-        end
-        _G.MatchaVDVaultApplied = values
-        return true
+        local ok = pcall(applygc, entries, values)
+        if ok then _G.MatchaVDVaultApplied = values end
+        return ok
     end
 
     local function SameValues(a, b)
         if not a or not b then return false end
-        for _, key in keys do
-            if not Matches(a[key], b[key]) then return false end
+        for i = 1, #keys do
+            if not Matches(a[keys[i]], b[keys[i]]) then return false end
         end
         return true
     end
 
-    local saveFolder = "AndrisMatchaVD"
-    local saveFile = saveFolder .. "/vault_scan.json"
-
     local function SaveEntries(list)
         local saved = {}
-        for _, entry in list do
-            saved[#saved + 1] = {Key = entry.key, Addr = string.format("%.0f", tonumber(entry.addr) or 0)}
+        for i = 1, #list do
+            local entry = list[i]
+            saved[i] = {Key = entry.key, Addr = string.format("%.0f", tonumber(entry.addr) or 0)}
         end
         if not isfolder(saveFolder) then makefolder(saveFolder) end
-        if HttpService then pcall(function() writefile(saveFile, HttpService:JSONEncode({JobId = game.JobId, Entries = saved})) end) end
+        pcall(writefile, saveFile, JsonEncode({JobId = game.JobId, Entries = saved}))
     end
 
     local function LoadEntries()
@@ -3774,7 +3603,8 @@ do
         local data = JsonDecode(readfile(saveFile))
         if type(data) ~= "table" or data.JobId ~= game.JobId or type(data.Entries) ~= "table" then return nil end
         local list, found = {}, {}
-        for _, item in data.Entries do
+        for i = 1, #data.Entries do
+            local item = data.Entries[i]
             local addr = tonumber(item.Addr)
             if not addr or not Valid(addr) then return nil end
             local readOk, slots = pcall(readtbl, addr, 1)
@@ -3783,8 +3613,8 @@ do
             list[#list + 1] = {key = item.Key, type = "number", addr = addr, value = slot.value}
             found[item.Key] = true
         end
-        for _, key in keys do
-            if not found[key] then return nil end
+        for i = 1, #keys do
+            if not found[keys[i]] then return nil end
         end
         return list
     end
@@ -3798,385 +3628,487 @@ do
     local entries = session.Entries
     vault.Ready = entries ~= nil
     local requested = false
-
-    local popup = Drawing.new("Text")
-    if textFont then popup.Font = textFont end
-    popup.Size = 20
-    popup.Center = true
-    popup.Outline = true
-    popup.Color = Color3.fromRGB(255, 255, 255)
-    popup.Text = "Scanning memory for always fast vault\nESP is turned off for a few seconds."
-    popup.Visible = false
-    allDrawings[#allDrawings + 1] = popup
+    local popup
 
     local function ScanWithPopup()
         vault.Scanning = true
-        local window = uiWindow
-        local wasVisible = window and window.Visible
-        if window then
-            window.Visible, window.Open, window.Drag = false, nil, nil
-            window.InputBlocked = false
+        if not popup then
+            popup = Drawing.new("Text")
+            if textFont then popup.Font = textFont end
+            popup.Size = 20
+            popup.Center = true
+            popup.Outline = true
+            popup.Color = Color3.fromRGB(255, 255, 255)
+            popup.Text = "Scanning memory for always fast vault\nESP is turned off for a few seconds."
+            allDrawings[#allDrawings + 1] = popup
         end
-        setrobloxinput(true)
         local camera = workspace.CurrentCamera
         local size = camera and camera.ViewportSize
-        if size then popup.Position = Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2 - 40)) end
+        if size then popup.Position = Vector2.new(math.floor(size.X * 0.5), math.floor(size.Y * 0.5 - 40)) end
         popup.Visible = true
-        Sleep(.3)
+        task.wait(0.25)
         entries = Scan(FastValues())
         session.Entries = entries
         if entries then SaveEntries(entries) end
         popup.Visible = false
         vault.Scanning = false
         vault.Ready = entries ~= nil
-        if window and wasVisible and window.Alive then window.Visible = true end
     end
 
     vault.ScanNow = function()
-        if entries or vault.Scanning or requested then return end
-        if world.LocalTeam ~= "Survivors" then
+        if vault.Scanning or requested then
+            notify("Scan already in progress...", "Fast vault", 3)
+            return
+        end
+        if TeamName(LocalPlayer) ~= "Survivors" then
             notify("You need to be a survivor to scan for always fast vault.", "Fast vault", 4)
             return
         end
-        requested = "Manual"
+        entries = nil
+        session.Entries = nil
+        session.Written = nil
+        vault.Ready = false
+        requested = true
     end
 
-    AddJob("Fast vault", false, function()
+    SpawnLoop("Fast vault", function()
         while Running() do
             if requested then
                 requested = false
-                if not entries then
-                    ScanWithPopup()
-                    if not entries then notify("Scan failed, try again.", "Fast vault", 4) end
+                ScanWithPopup()
+                if entries then
+                    notify("Fast vault scanned! Press bind to toggle ON/OFF.", "Fast vault", 3)
+                else
+                    notify("Scan failed, try again.", "Fast vault", 4)
                 end
             end
             if entries then
                 local wanted = if vault.Enabled then FastValues() else gameDefaults
-                if not SameValues(session.Written, wanted) and Apply(entries, wanted) then session.Written = table.clone(wanted) end
+                if not SameValues(session.Written, wanted) and Apply(entries, wanted) then
+                    session.Written = table.clone(wanted)
+                end
             end
-            Sleep(if entries then checkInterval else .1)
+            task.wait(0.5)
         end
     end)
 end
 
-local uiSource = httpget("https://raw.githubusercontent.com/tester945/KdmFTiAR/refs/heads/main/UIlib.lua")
-if uiSource == "" and isfile("MatchaUI.lua") then uiSource = readfile("MatchaUI.lua") end
-if uiSource ~= "" then
-    -- UIlib uses task.wait(1 / 60) which jitters at ~30 Hz in Matcha; drive Window:Step() on Heartbeat (58 Hz)
-    uiSource = string.gsub(uiSource,
-        "task%.spawn%(function%(%)%s*while self%.Alive do%s*self:Step%(%)%s*task%.wait%(1 / 60%)%s*end%s*end%)",
-        "self.__hb = game:GetService(\"RunService\").Heartbeat:Connect(function() if self.Alive then self:Step() end end)",
-        1)
-    uiSource = string.gsub(uiSource,
-        "self%.Alive = false",
-        "self.Alive = false; if self.__hb then self.__hb:Disconnect(); self.__hb = nil end",
-        1)
-    -- UIlib.lua shadows `open` in DrawPopup for color pickers, dropping `open.Anim` (causes nil <= 0 at line 563)
-    uiSource = string.gsub(uiSource, "H = open%.H}", "H = open.H, Anim = open.Anim}", 1)
-    -- rename Menu section to Config and use pure-Luau JSON fallback when HttpService is nil
-    uiSource = string.gsub(uiSource, 'self:tab%("Settings"%):section%("Menu"%)', 'self:tab("Settings"):section("Config")', 1)
-    uiSource = string.gsub(uiSource, "pcall%(HttpService%.JSONDecode, HttpService, readfile%(path%)%)", "pcall(_G.__vdJsonDecode, readfile(path))", 1)
-    uiSource = string.gsub(uiSource, "pcall%(HttpService%.JSONEncode, HttpService, data%)", "pcall(_G.__vdJsonEncode, data)", 1)
-    uiSource = string.gsub(uiSource, 'local version = "V" .. tostring%(self%.Version%)', 'local version = tostring(self.Version)', 1)
-    -- add scrollbar (drag/click/arrow keys) when a section's controls exceed the panel height
-    uiSource = string.gsub(uiSource,
-        'elseif drag%.Kind == "slider" then',
-        'elseif drag.Kind == "scroll" then\n        drag.Section.Scroll = math.clamp((m.Y - drag.Y) / math.max(drag.H, 1), 0, 1) * drag.Max\n    elseif drag.Kind == "slider" then',
-        1)
-    local oldTwoColStart = [[    local chipX = cx]]
-    local oldTwoColEnd = [[        self.Blocked = blocked
-        self.DrawAlpha = self.Alpha
-    end]]
-    local newTwoColBlock = [[    local py, ph = y + 46, h - 46 - footerHeight
-    local count = 0
-    local switch = EaseOut((os.clock() - self.SwitchAt) / .2)
-    local cards = {}
-    local colH = {0, 0}
-    for _, section in tab.Sections do
-        local secH = 38
-        local hasVisible = false
-        for _, c in section.Controls do
-            local shown = not c.Show or c.Show(self)
-            if shown then count += 1 end
-            if c.SeenFrame ~= self.Frame - 1 then c.Appear = nil end
-            c.SeenFrame = self.Frame
-            c.Appear = Approach(c.Appear, if shown then 1 else 0, self.Dt, 16)
-            if c.Appear > 0 then
-                hasVisible = true
-                local e = EaseOut(c.Appear)
-                local height = controlHeights[c.Type] or 28
-                if c.Type == "label" and c.Options.Height then height = c.Options.Height end
-                secH += (height + 4) * e
-            end
+-- Native Matcha UI Binding (zero animations, zero Drawing menu overhead, zero per-frame closures)
+local PollVaultKey
+if UI and UI.AddTab then
+    local veilKbWidget, giftKbWidget, vaultKbWidget
+    local vaultKeyWasDown, giftKeyWasDown = false, false
+    local savedKeys = {veil = 0x06, vault = 0x77, gift = 0}
+    local keysApplied = {veil = false, vault = false, gift = false}
+
+    local cfgFolder = "AndrisMatchaVD"
+    local cfgFile = cfgFolder .. "/config.json"
+    local configDirty = false
+
+    local function ColorToArr(c)
+        return {math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)}
+    end
+    local function ArrToColor(a, fallback)
+        if type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
+            return Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255))
         end
-        if hasVisible or #section.Controls == 0 then
-            local col = if colH[1] <= colH[2] then 1 else 2
-            cards[#cards + 1] = {Section = section, Col = col, Top = colH[col], Height = secH}
-            colH[col] += secH + 10
+        return fallback
+    end
+
+    local function SaveConfig()
+        configDirty = false
+        local data = {
+            bAutoCrouch = bAutoCrouch,
+            bBlind = world.Blind.Enabled,
+            bAutoSkillCheck = bAutoSkillCheck,
+            bSkillRandomDelay = bSkillRandomDelay,
+            bSkillFixedDelay = bSkillFixedDelay,
+            bVeilAim = world.VeilAim.Enabled,
+            veilFov = world.VeilAim.Fov,
+            veilSpeed = world.VeilAim.Speed,
+            vaultAngle = vault.Angle,
+            bGeneratorESP = bGeneratorESP,
+            bKickedColor = bKickedColor,
+            bPalletESP = bPalletESP,
+            bWindowESP = bWindowESP,
+            bTrapESP = bTrapESP,
+            bZombieESP = bZombieESP,
+            bGiftESP = bGiftESP,
+            bInfoHud = bInfoHud,
+            bGenRepairEta = bGenRepairEta,
+            bDaggerTrajectory = bDaggerTrajectory,
+            bVeilCrosshair = bVeilCrosshair,
+            keyVeil = savedKeys.veil,
+            keyVault = savedKeys.vault,
+            keyGift = savedKeys.gift,
+            colGen = ColorToArr(generatorColor),
+            colGenDone = ColorToArr(completedColor),
+            colKicked = ColorToArr(regressingColor),
+            colPal = ColorToArr(palletColor),
+            colWin = ColorToArr(windowColor),
+            colTrap = ColorToArr(trapColor),
+            colZombie = ColorToArr(zombieColor),
+            colGift = ColorToArr(giftColor),
+            colDagS = ColorToArr(daggerColor),
+            colDagE = ColorToArr(daggerEndColor),
+            colXhair = ColorToArr(crosshairColor),
+        }
+        if not isfolder(cfgFolder) then makefolder(cfgFolder) end
+        pcall(writefile, cfgFile, JsonEncode(data))
+    end
+
+    local function LoadConfig()
+        if not isfile(cfgFile) then return end
+        local ok, raw = pcall(readfile, cfgFile)
+        if not ok or type(raw) ~= "string" then return end
+        local data = JsonDecode(raw)
+        if type(data) ~= "table" then return end
+        if type(data.bAutoCrouch) == "boolean" then bAutoCrouch = data.bAutoCrouch end
+        if type(data.bBlind) == "boolean" then world.Blind.Enabled = data.bBlind end
+        if type(data.bAutoSkillCheck) == "boolean" then bAutoSkillCheck = data.bAutoSkillCheck end
+        if type(data.bSkillRandomDelay) == "boolean" then bSkillRandomDelay = data.bSkillRandomDelay end
+        if type(data.bSkillFixedDelay) == "number" then bSkillFixedDelay = math.clamp(data.bSkillFixedDelay, 0, 0.1) end
+        if type(data.bVeilAim) == "boolean" then world.VeilAim.Enabled = data.bVeilAim end
+        if type(data.veilFov) == "number" then world.VeilAim.Fov = math.clamp(data.veilFov, 5, 180) end
+        if type(data.veilSpeed) == "number" then world.VeilAim.Speed = math.clamp(data.veilSpeed, 0.05, 1) end
+        if type(data.vaultAngle) == "number" then vault.Angle = math.clamp(data.vaultAngle, 0, 180) end
+        if type(data.bGeneratorESP) == "boolean" then bGeneratorESP = data.bGeneratorESP end
+        if type(data.bKickedColor) == "boolean" then bKickedColor = data.bKickedColor end
+        if type(data.bPalletESP) == "boolean" then bPalletESP = data.bPalletESP end
+        if type(data.bWindowESP) == "boolean" then bWindowESP = data.bWindowESP end
+        if type(data.bTrapESP) == "boolean" then bTrapESP = data.bTrapESP end
+        if type(data.bZombieESP) == "boolean" then bZombieESP = data.bZombieESP end
+        if type(data.bGiftESP) == "boolean" then bGiftESP = data.bGiftESP end
+        if type(data.bInfoHud) == "boolean" then bInfoHud = data.bInfoHud end
+        if type(data.bGenRepairEta) == "boolean" then bGenRepairEta = data.bGenRepairEta end
+        if type(data.bDaggerTrajectory) == "boolean" then bDaggerTrajectory = data.bDaggerTrajectory end
+        if type(data.bVeilCrosshair) == "boolean" then bVeilCrosshair = data.bVeilCrosshair end
+        if type(data.keyVeil) == "number" then savedKeys.veil = data.keyVeil end
+        if type(data.keyVault) == "number" then savedKeys.vault = data.keyVault end
+        if type(data.keyGift) == "number" then savedKeys.gift = data.keyGift end
+        generatorColor = ArrToColor(data.colGen, generatorColor)
+        completedColor = ArrToColor(data.colGenDone, completedColor)
+        regressingColor = ArrToColor(data.colKicked, regressingColor)
+        palletColor = ArrToColor(data.colPal, palletColor)
+        windowColor = ArrToColor(data.colWin, windowColor)
+        trapColor = ArrToColor(data.colTrap, trapColor)
+        zombieColor = ArrToColor(data.colZombie, zombieColor)
+        giftColor = ArrToColor(data.colGift, giftColor)
+        daggerColor = ArrToColor(data.colDagS, daggerColor)
+        daggerEndColor = ArrToColor(data.colDagE, daggerEndColor)
+        crosshairColor = ArrToColor(data.colXhair, crosshairColor)
+        RebuildDaggerGradient()
+
+        local set = UI.SetValue
+        if set then
+            set("vd_crouch2", bAutoCrouch)
+            set("vd_blind", world.Blind.Enabled)
+            set("vd_skill", bAutoSkillCheck)
+            set("vd_skill_rand", bSkillRandomDelay)
+            set("vd_skill_delay", math.floor(bSkillFixedDelay * 1000 + 0.5))
+            set("vd_veil_aim", world.VeilAim.Enabled)
+            set("vd_veil_fov", world.VeilAim.Fov)
+            set("vd_veil_aimspeed", world.VeilAim.Speed)
+            set("vd_veil_xhair", bVeilCrosshair)
+            set("vd_vault", vault.Enabled)
+            set("vd_vault_angle", vault.Angle)
+            set("vd_gen", bGeneratorESP)
+            set("vd_kicked", bKickedColor)
+            set("vd_pal", bPalletESP)
+            set("vd_win", bWindowESP)
+            set("vd_trap", bTrapESP)
+            set("vd_zombie", bZombieESP)
+            set("vd_gift_esp", bGiftESP)
+            set("vd_hud", bInfoHud)
+            set("vd_gen_eta", bGenRepairEta)
+            set("vd_dagger2", bDaggerTrajectory)
         end
     end
-    local totalH = math.max(colH[1], colH[2])
-    local viewH = math.max(ph - 4, 1)
-    local maxScroll = math.max(0, totalH - viewH)
-    tab.Scroll = math.clamp(tab.Scroll or 0, 0, maxScroll)
-    if maxScroll > 0 and not self.Blocked and self:Hover(cx, py, cw, ph) then
-        if iskeypressed(0x28) then tab.Scroll = math.min(maxScroll, tab.Scroll + 260 * self.Dt) end
-        if iskeypressed(0x26) then tab.Scroll = math.max(0, tab.Scroll - 260 * self.Dt) end
+    LoadConfig()
+
+    local enumToVK = {}
+    do
+        local okE, kc = pcall(function() return Enum.KeyCode end)
+        if okE and kc then
+            for b = 0x41, 0x5A do
+                local ok, e = pcall(function() return kc[string.char(b)] end)
+                if ok and e then enumToVK[e] = b end
+            end
+            for f = 1, 12 do
+                local ok, e = pcall(function() return kc["F" .. f] end)
+                if ok and e then enumToVK[e] = 0x70 + f - 1 end
+            end
+            local numNames = {"Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"}
+            for i = 1, 10 do
+                local ok, e = pcall(function() return kc[numNames[i]] end)
+                if ok and e then enumToVK[e] = 0x30 + i - 1 end
+            end
+            local extra = {
+                Space = 0x20, Tab = 0x09, LeftShift = 0xA0, RightShift = 0xA1,
+                LeftControl = 0xA2, RightControl = 0xA3, LeftAlt = 0xA4, RightAlt = 0xA5,
+                Insert = 0x2D, Delete = 0x2E, Home = 0x24, End = 0x23,
+            }
+            for name, vk in pairs(extra) do
+                local ok, e = pcall(function() return kc[name] end)
+                if ok and e then enumToVK[e] = vk end
+            end
+        end
+        local okU, uit = pcall(function() return Enum.UserInputType end)
+        if okU and uit then
+            local mb = {MouseButton1 = 0x01, MouseButton2 = 0x02, MouseButton3 = 0x04}
+            for name, vk in pairs(mb) do
+                local ok, e = pcall(function() return uit[name] end)
+                if ok and e then enumToVK[e] = vk end
+            end
+        end
     end
-    local contentW = cw - (if maxScroll > 0 then 10 else 0)
-    local colW = math.floor((contentW - 10) / 2)
-    local colX = {cx, cx + colW + 10}
-    local baseY = py + (1 - switch) * 10 - tab.Scroll
-    local bottom = py + ph - 2
-    local blocked = self.Blocked
-    for _, card in cards do
-        local section = card.Section
-        local cxCard = colX[card.Col]
-        local cyCard = baseY + card.Top
-        local chCard = card.Height
-        if cyCard + chCard > py and cyCard < bottom then
-            local drawTop = math.max(cyCard, py)
-            local drawBot = math.min(cyCard + chCard, bottom)
-            local drawH = drawBot - drawTop
-            if drawH >= 12 then
-                self.DrawAlpha = self.Alpha * switch
-                self:Rect(cxCard, drawTop, colW, drawH, theme.Panel, 8, 101)
-                self:Rect(cxCard, drawTop, colW, drawH, theme.Off, 8, 102, false, .55)
-            end
-            if cyCard >= py - 2 and cyCard + 28 <= bottom then
-                self:Text(section.Name, cxCard + 12, cyCard + 10, 13, theme.Text, 103)
-                self:Rect(cxCard + 10, cyCard + 30, colW - 20, 1, theme.Off, 0, 102, true, .45)
-            end
-            local rx, rw = cxCard + 10, colW - 20
-            local ry = cyCard + 36
-            for _, c in section.Controls do
-                if c.Appear and c.Appear > 0 then
-                    local shown = not c.Show or c.Show(self)
-                    local e = EaseOut(c.Appear)
-                    local height = controlHeights[c.Type] or 28
-                    if c.Type == "label" and c.Options.Height then height = c.Options.Height end
-                    if ry >= py + 2 and ry + height <= bottom then
-                        local centreY = ry + height / 2
-                        self.DrawAlpha = self.Alpha * switch * e
-                        if e < 1 then self.RowScale, self.RowX, self.RowY = .7 + .3 * e, rx + rw / 2, centreY end
-                        self.Blocked = blocked or not shown or e < 1
-                        drawers[c.Type](self, c, rx, ry, rw)
-                        self.RowScale = nil
-                    end
-                    ry += (height + 4) * e
+
+    local function ToVK(k)
+        if type(k) == "number" then return k end
+        if k ~= nil then return enumToVK[k] or 0 end
+        return 0
+    end
+
+    PollVaultKey = function()
+        if not isrbxactive() then
+            vaultKeyWasDown, giftKeyWasDown = false, false
+            return
+        end
+
+        local vKey = if vaultKbWidget then ToVK(vaultKbWidget:GetKey()) else savedKeys.vault
+        if vKey ~= 0 then
+            local down = iskeypressed(vKey) == true
+            if down and not vaultKeyWasDown then
+                if not vault.Ready then
+                    if vault.ScanNow then vault.ScanNow() end
+                else
+                    vault.Enabled = not vault.Enabled
+                    UI.SetValue("vd_vault", vault.Enabled)
+                    notify("Always fast vault: " .. (if vault.Enabled then "ON" else "OFF"), "Fast vault", 2)
                 end
             end
+            vaultKeyWasDown = down
+        else
+            vaultKeyWasDown = false
         end
-    end
-    self.Blocked = blocked
-    self.DrawAlpha = self.Alpha
-    if maxScroll > 0 then
-        local trackX, trackY, trackH = cx + cw - 5, py + 4, math.max(ph - 8, 10)
-        local thumbH = math.max(20, trackH * (viewH / totalH))
-        local frac = tab.Scroll / maxScroll
-        local thumbY = trackY + (trackH - thumbH) * frac
-        local dragging = self.Drag and self.Drag.Kind == "scroll" and self.Drag.Section == tab
-        local hovering = not blocked and self:Hover(trackX - 6, trackY, 14, trackH)
-        self:Rect(trackX, trackY, 4, trackH, theme.Main, 2, 102, true, .6)
-        self:Rect(trackX, thumbY, 4, thumbH, if dragging or hovering then theme.Accent else theme.Off, 2, 103)
-        if not blocked and self.Mouse.Clicked and hovering then
-            local clickFrac = math.clamp((self.Mouse.Y - trackY - thumbH * .5) / math.max(trackH - thumbH, 1), 0, 1)
-            tab.Scroll = clickFrac * maxScroll
-            self.Drag = {Kind = "scroll", Section = tab, Y = trackY + thumbH * .5, H = math.max(trackH - thumbH, 1), Max = maxScroll}
-        end
-    end]]
-    do
-        local s1 = string.find(uiSource, oldTwoColStart, 1, true)
-        local s2 = s1 and string.find(uiSource, oldTwoColEnd, s1, true)
-        if s1 and s2 then
-            local e2 = s2 + #oldTwoColEnd - 1
-            uiSource = string.sub(uiSource, 1, s1 - 1) .. newTwoColBlock .. string.sub(uiSource, e2 + 1)
-        end
-    end
-    loadstring(uiSource)()
-end
-local UILib = _G.MatchaUILib
--- monochrome black / white / grey theme
-if UILib and UILib.Theme then
-    local theme = UILib.Theme
-    theme.Main = Color3.fromRGB(13, 13, 13)         -- #0d0d0d
-    theme.Panel = Color3.fromRGB(27, 27, 27)        -- #1b1b1b
-    theme.Hover = Color3.fromRGB(41, 41, 41)        -- #292929
-    theme.Off = Color3.fromRGB(64, 64, 64)          -- #404040
-    theme.Disabled = Color3.fromRGB(87, 87, 87)     -- #575757
-    theme.Sub = Color3.fromRGB(114, 114, 114)       -- #727272
-    theme.Accent = Color3.fromRGB(135, 135, 135)    -- #878787
-    theme.Text = Color3.fromRGB(155, 155, 155)      -- #9b9b9b
-    theme.AccentBright = Color3.fromRGB(180, 180, 180) -- #b4b4b4
-end
-if UILib then
-    local window = UILib.new({Title = "Andris", Subtitle = "Violence District", Version = "Fork", Folder = "AndrisMatchaVD", Footer = "", BlockInput = true, Width = 680, Height = 460})
-    if window.Width < 620 then window.Width = 680 end
-    if window.Height < 420 then window.Height = 460 end
-    uiWindow = window
-    -- a saved window position can end up off-screen (menu looks hidden): pull it back in
-    do
-        local camera = workspace.CurrentCamera
-        local viewport = camera and camera.ViewportSize
-        if viewport and viewport.X > 0 and viewport.Y > 0 then
-            window.X = math.clamp(window.X, 0, math.max(0, viewport.X - window.Width))
-            window.Y = math.clamp(window.Y, 0, math.max(0, viewport.Y - window.Height - 40))
-        end
-    end
-    window.OnUnload = function()
-        if Running() then guard.Unload("menu unloaded") end
-    end
 
-    local function Bool(setter)
-        return function(v) setter(v == true) end
-    end
-
-    local mainTab = window:tab("Main")
-    local main = mainTab:section("Main")
-    main:toggle({Name = "Auto crouch (Abysswalker)", Flag = "vd_crouch2", Default = bAutoCrouch, Callback = Bool(function(v) bAutoCrouch = v end)})
-    main:toggle({Name = "Hide flashlight blind", Flag = "vd_blind", Default = world.Blind.Enabled, Callback = Bool(function(v) world.Blind.Enabled = v end)})
-
-    local skillSec = mainTab:section("Skill check")
-    skillSec:toggle({Name = "Auto skill check", Flag = "vd_skill", Default = bAutoSkillCheck, Callback = Bool(function(v) bAutoSkillCheck = v end)})
-    skillSec:toggle({Name = "Random delay (15-50ms)", Flag = "vd_skill_rand", Default = VD.bSkillRandomDelay, Callback = Bool(function(v) VD.bSkillRandomDelay = v end)})
-    skillSec:slider({Name = "Skill check delay", Flag = "vd_skill_delay", Min = 0, Max = 100, Step = 5, Format = "%d ms", Default = 0, Show = function() return not VD.bSkillRandomDelay end, Callback = function(v)
-        VD.bSkillFixedDelay = math.clamp(tonumber(v) or 0, 0, 100) / 1000
-    end})
-    skillSec:label({Height = 16, Size = 11, Accent = true, Label = function() return "Recent skill checks:" end})
-    skillSec:label({Height = 16, Size = 11, Label = function() return VD.SkillHistory[1] or "No skill checks yet" end})
-    for idx = 2, 4 do
-        local i = idx
-        skillSec:label({Height = 16, Size = 11, Show = function() return VD.SkillHistory[i] ~= nil end, Label = function() return VD.SkillHistory[i] end})
-    end
-
-    local aiming = mainTab:section("Veil aimbot")
-    aiming:toggle({Name = "Aimbot", Flag = "vd_veil_aim", Default = world.VeilAim.Enabled, Callback = Bool(function(v) world.VeilAim.Enabled = v end)})
-    aiming:keybind({Name = "Aimbot key (hold)", Flag = "vd_veil_kb", Default = 0x06})
-    world.VeilAim.KeyHeld = function() return window:keyHeld("vd_veil_kb") end
-    aiming:slider({Name = "Aimbot FOV (degrees)", Flag = "vd_veil_fov", Min = 5, Max = 180, Default = world.VeilAim.Fov, Callback = function(v)
-        world.VeilAim.Fov = math.clamp(tonumber(v) or 30, 5, 180)
-    end})
-    aiming:slider({Name = "Aimbot speed", Flag = "vd_veil_aimspeed", Min = .05, Max = 1, Float = true, Default = world.VeilAim.Speed, Callback = function(v)
-        world.VeilAim.Speed = math.clamp(tonumber(v) or 1, .05, 1)
-    end})
-
-    local vaulting = mainTab:section("Fast vault")
-    vaulting:toggle({Name = "Always fast vault", Flag = "vd_vault", Default = vault.Enabled, Show = function() return vault.Ready == true end, Callback = Bool(function(v) vault.Enabled = v end)})
-    local function VaultReady() return vault.Ready == true end
-    vaulting:slider({Name = "Approach angle", Flag = "vd_vault_angle", Min = 0, Max = 180, Step = 5, Format = "%d deg", Default = vault.Angle, Show = VaultReady, Callback = function(v)
-        vault.Angle = math.clamp(tonumber(v) or 180, 0, 180)
-    end})
-    vaulting:button({Name = "Scan for always fast vault", Callback = function()
-        if vault.ScanNow then vault.ScanNow() end
-    end})
-
-    local visualTab = window:tab("Visual")
-    local esp = visualTab:section("ESP")
-    esp:toggle({Name = "Generator ESP", Flag = "vd_gen", Default = bGeneratorESP, Callback = Bool(function(v) bGeneratorESP = v end)})
-    esp:toggle({Name = "Kicked generator color", Flag = "vd_kicked", Default = bKickedColor, Callback = Bool(function(v) bKickedColor = v end)})
-    esp:toggle({Name = "Pallet ESP", Flag = "vd_pal", Default = bPalletESP, Callback = Bool(function(v) bPalletESP = v end)})
-    esp:toggle({Name = "Window ESP", Flag = "vd_win", Default = bWindowESP, Callback = Bool(function(v) bWindowESP = v end)})
-    esp:toggle({Name = "Bear trap ESP", Flag = "vd_trap", Default = bTrapESP, Callback = Bool(function(v) bTrapESP = v end)})
-    esp:toggle({Name = "Cure zombie skeleton ESP", Flag = "vd_zombie", Default = bZombieESP, Callback = Bool(function(v) bZombieESP = v end)})
-    esp:toggle({Name = "Gift ESP", Flag = "vd_gift", Default = bGiftESP, Callback = Bool(function(v) bGiftESP = v end)})
-    esp:keybind({Name = "Gift ESP bind", Flag = "vd_gift_kb", Default = 0})
-
-    local hudSec = visualTab:section("HUD")
-    hudSec:toggle({Name = "Info HUD", Flag = "vd_hud", Default = bInfoHud, Callback = Bool(function(v) bInfoHud = v end)})
-    hudSec:toggle({Name = "Generator repair timer", Flag = "vd_gen_eta", Default = bGenRepairEta, Callback = Bool(function(v) bGenRepairEta = v end)})
-    hudSec:toggle({Name = "Veil dagger trajectory", Flag = "vd_dagger2", Default = bDaggerTrajectory, Callback = Bool(function(v) bDaggerTrajectory = v end)})
-
-    local highlighting = visualTab:section("Highlighting")
-    highlighting:slider({Name = "Highlight render distance", Flag = "vd_hl_dist", Min = 25, Max = 1000, Step = 25, Default = highlightDistance, Callback = function(v)
-        highlightDistance = math.clamp(tonumber(v) or 1000, 25, 1000)
-    end})
-    highlighting:toggle({Name = "Highlight fill", Flag = "vd_hl_fill", Default = bHighlightFill, Callback = Bool(function(v) bHighlightFill = v end)})
-    highlighting:toggle({Name = "Highlight outline", Flag = "vd_hl_outline", Default = bHighlightOutline, Callback = Bool(function(v) bHighlightOutline = v end)})
-
-    local colors = visualTab:section("Colors")
-    colors:color({Name = "Generator", Flag = "vd_gen_col", Default = generatorColor, Callback = function(c) generatorColor = c end})
-    colors:color({Name = "Completed generator", Flag = "vd_gen_done", Default = completedColor, Callback = function(c) completedColor = c end})
-    colors:color({Name = "Kicked generator", Flag = "vd_kicked_col", Default = regressingColor, Callback = function(c) regressingColor = c end})
-    colors:color({Name = "Pallet", Flag = "vd_pal_col", Default = palletColor, Callback = function(c) palletColor = c end})
-    colors:color({Name = "Window", Flag = "vd_win_col", Default = windowColor, Callback = function(c) windowColor = c end})
-    colors:color({Name = "Bear trap", Flag = "vd_trap_col", Default = trapColor, Callback = function(c) trapColor = c end})
-    colors:color({Name = "Cure zombie", Flag = "vd_zombie_col", Default = zombieColor, Callback = function(c) zombieColor = c end})
-    colors:color({Name = "Gift", Flag = "vd_gift_col", Default = giftColor, Callback = function(c) giftColor = c end})
-    colors:color({Name = "Enemy dagger start", Flag = "vd_dagger_start", Default = daggerColor, Callback = function(c)
-        daggerColor = c
-        RebuildDaggerGradient()
-    end})
-    colors:color({Name = "Enemy dagger end", Flag = "vd_dagger_end", Default = daggerEndColor, Callback = function(c)
-        daggerEndColor = c
-        RebuildDaggerGradient()
-    end})
-
-    window:start()
-
-    local settingsTab = window.Tabs[#window.Tabs]
-    local cfg = settingsTab and settingsTab.Sections[1]
-    if cfg then
-        cfg:label("Your config saves and loads automatically.")
-    end
-    if settingsTab and UILib.Theme then
-        local theme = UILib.Theme
-        local presets = {
-            Monochrome = {
-                Main = Color3.fromRGB(13, 13, 13), Panel = Color3.fromRGB(27, 27, 27), Hover = Color3.fromRGB(41, 41, 41),
-                Off = Color3.fromRGB(64, 64, 64), Disabled = Color3.fromRGB(87, 87, 87), Sub = Color3.fromRGB(114, 114, 114),
-                Accent = Color3.fromRGB(135, 135, 135), Text = Color3.fromRGB(155, 155, 155), AccentBright = Color3.fromRGB(180, 180, 180),
-            },
-            Gruvbox = {
-                Main = Color3.fromRGB(29, 32, 33), Panel = Color3.fromRGB(50, 48, 47), Hover = Color3.fromRGB(62, 59, 57),
-                Off = Color3.fromRGB(80, 73, 69), Disabled = Color3.fromRGB(102, 92, 84), Sub = Color3.fromRGB(168, 153, 132),
-                Accent = Color3.fromRGB(181, 148, 255), Text = Color3.fromRGB(235, 219, 178), AccentBright = Color3.fromRGB(206, 184, 255),
-            },
-            ["Zero Dark"] = {
-                Main = Color3.fromRGB(14, 14, 18), Panel = Color3.fromRGB(22, 22, 28), Hover = Color3.fromRGB(32, 32, 40),
-                Off = Color3.fromRGB(48, 48, 60), Disabled = Color3.fromRGB(90, 90, 108), Sub = Color3.fromRGB(145, 145, 165),
-                Accent = Color3.fromRGB(230, 145, 185), Text = Color3.fromRGB(235, 235, 245), AccentBright = Color3.fromRGB(255, 175, 210),
-            },
-            Midnight = {
-                Main = Color3.fromRGB(10, 14, 22), Panel = Color3.fromRGB(18, 24, 36), Hover = Color3.fromRGB(28, 36, 52),
-                Off = Color3.fromRGB(45, 58, 82), Disabled = Color3.fromRGB(78, 92, 118), Sub = Color3.fromRGB(130, 148, 175),
-                Accent = Color3.fromRGB(100, 165, 255), Text = Color3.fromRGB(225, 235, 250), AccentBright = Color3.fromRGB(145, 195, 255),
-            },
-        }
-        local themeSec = settingsTab:section("Theme")
-        local applyingPreset = false
-        themeSec:dropdown({Name = "Theme preset", Flag = "vd_theme_preset", Values = {"Monochrome", "Gruvbox", "Zero Dark", "Midnight"}, Default = "Monochrome", Callback = function(name)
-            local p = presets[name]
-            if not p then return end
-            applyingPreset = true
-            for k, col in pairs(p) do
-                theme[k] = col
-                window:set("vd_th_" .. k, col)
+        local gKey = if giftKbWidget then ToVK(giftKbWidget:GetKey()) else savedKeys.gift
+        if gKey ~= 0 and (UI.GetValue("vd_gift_bind") ~= false) then
+            local down = iskeypressed(gKey) == true
+            if down and not giftKeyWasDown then
+                bGiftESP = not bGiftESP
+                UI.SetValue("vd_gift_esp", bGiftESP)
+                configDirty = true
+                notify("Gift ESP: " .. (if bGiftESP then "ON" else "OFF"), "Gift ESP", 2)
             end
-            applyingPreset = false
-        end})
-        for _, key in {"Main", "Panel", "Hover", "Off", "Accent", "AccentBright", "Text", "Sub", "Disabled"} do
-            themeSec:color({Name = key, Flag = "vd_th_" .. key, Default = theme[key], Callback = function(c)
-                theme[key] = c
-            end})
-            local savedCol = window:get("vd_th_" .. key)
-            if savedCol then theme[key] = savedCol end
+            giftKeyWasDown = down
+        else
+            giftKeyWasDown = false
         end
     end
+
+    world.VeilAim.KeyHeld = function()
+        if veilKbWidget then
+            local k = ToVK(veilKbWidget:GetKey())
+            if k ~= 0 and iskeypressed(k) == true then return true end
+            return veilKbWidget:IsEnabled() == true
+        end
+        return savedKeys.veil ~= 0 and iskeypressed(savedKeys.veil) == true
+    end
+
+    IsGiftActive = function()
+        return bGiftESP
+    end
+
+    -- Pre-allocated static callbacks (never recreated inside UI.AddTab)
+    local function cbAutoCrouch(v) bAutoCrouch = v == true; configDirty = true end
+    local function cbBlind(v) world.Blind.Enabled = v == true; configDirty = true end
+    local function cbSkillCheck(v) bAutoSkillCheck = v == true; configDirty = true end
+    local function cbSkillRand(v) bSkillRandomDelay = v == true; configDirty = true end
+    local function cbSkillDelay(v) bSkillFixedDelay = math.clamp(tonumber(v) or 0, 0, 100) * 0.001; configDirty = true end
+    local function cbVeilAim(v) world.VeilAim.Enabled = v == true; configDirty = true end
+    local function cbVeilFov(v) world.VeilAim.Fov = math.clamp(tonumber(v) or 30, 5, 180); configDirty = true end
+    local function cbVeilSpeed(v) world.VeilAim.Speed = math.clamp(tonumber(v) or 1, 0.05, 1); configDirty = true end
+    local function cbVeilXhair(v) bVeilCrosshair = v == true; configDirty = true end
+    local function cbVeilXhairCol(c) if c then crosshairColor = c; configDirty = true end end
+    local function cbVault(v)
+        local want = v == true
+        if want and not vault.Ready then
+            UI.SetValue("vd_vault", false)
+            vault.Enabled = false
+            if vault.ScanNow then vault.ScanNow() end
+            return
+        end
+        vault.Enabled = want
+    end
+    local function cbVaultAngle(v) vault.Angle = math.clamp(tonumber(v) or 180, 0, 180); configDirty = true end
+    local function cbUnload() SaveConfig(); if Running() then guard.Unload("menu unloaded") end end
+
+    local function cbGenESP(v) bGeneratorESP = v == true; configDirty = true end
+    local function cbGenColors(c1, _, c2)
+        if c1 then generatorColor = c1 end
+        if c2 then completedColor = c2 end
+        configDirty = true
+    end
+    local function cbKicked(v) bKickedColor = v == true; configDirty = true end
+    local function cbKickedColor(c) if c then regressingColor = c; configDirty = true end end
+    local function cbPalESP(v) bPalletESP = v == true; configDirty = true end
+    local function cbPalColor(c) if c then palletColor = c; configDirty = true end end
+    local function cbWinESP(v) bWindowESP = v == true; configDirty = true end
+    local function cbWinColor(c) if c then windowColor = c; configDirty = true end end
+    local function cbTrapESP(v) bTrapESP = v == true; configDirty = true end
+    local function cbTrapColor(c) if c then trapColor = c; configDirty = true end end
+    local function cbZombieESP(v) bZombieESP = v == true; configDirty = true end
+    local function cbZombieColor(c) if c then zombieColor = c; configDirty = true end end
+    local function cbGiftESP(v) bGiftESP = v == true; configDirty = true end
+    local function cbGiftColor(c) if c then giftColor = c; configDirty = true end end
+    local function cbInfoHud(v) bInfoHud = v == true; configDirty = true end
+    local function cbGenEta(v) bGenRepairEta = v == true; configDirty = true end
+    local function cbDagger(v) bDaggerTrajectory = v == true; configDirty = true end
+    local function cbDaggerColors(c1, _, c2)
+        local changed = false
+        if c1 and c1 ~= daggerColor then daggerColor = c1; changed = true end
+        if c2 and c2 ~= daggerEndColor then daggerEndColor = c2; changed = true end
+        if changed then RebuildDaggerGradient(); configDirty = true end
+    end
+
+    SyncUI = function()
+        local get = UI.GetValue
+        if get then
+            local v
+            v = get("vd_crouch2"); if v ~= nil and bAutoCrouch ~= (v == true) then bAutoCrouch = v == true; configDirty = true end
+            v = get("vd_blind"); if v ~= nil and world.Blind.Enabled ~= (v == true) then world.Blind.Enabled = v == true; configDirty = true end
+            v = get("vd_skill"); if v ~= nil and bAutoSkillCheck ~= (v == true) then bAutoSkillCheck = v == true; configDirty = true end
+            v = get("vd_skill_rand"); if v ~= nil and bSkillRandomDelay ~= (v == true) then bSkillRandomDelay = v == true; configDirty = true end
+            v = get("vd_skill_delay"); if type(v) == "number" then
+                local d = math.clamp(v, 0, 100) * 0.001
+                if math.abs(bSkillFixedDelay - d) > 1e-6 then bSkillFixedDelay = d; configDirty = true end
+            end
+            v = get("vd_veil_aim"); if v ~= nil and world.VeilAim.Enabled ~= (v == true) then world.VeilAim.Enabled = v == true; configDirty = true end
+            v = get("vd_veil_fov"); if type(v) == "number" then
+                local f = math.clamp(v, 5, 180)
+                if world.VeilAim.Fov ~= f then world.VeilAim.Fov = f; configDirty = true end
+            end
+            v = get("vd_veil_aimspeed"); if type(v) == "number" then
+                local s = math.clamp(v, 0.05, 1)
+                if math.abs(world.VeilAim.Speed - s) > 1e-6 then world.VeilAim.Speed = s; configDirty = true end
+            end
+            v = get("vd_veil_xhair"); if v ~= nil and bVeilCrosshair ~= (v == true) then bVeilCrosshair = v == true; configDirty = true end
+            v = get("vd_vault"); if v ~= nil then
+                if vault.Ready then vault.Enabled = v == true
+                elseif v == true then vault.Enabled = false; UI.SetValue("vd_vault", false) end
+            end
+            v = get("vd_vault_angle"); if type(v) == "number" then
+                local a = math.clamp(v, 0, 180)
+                if vault.Angle ~= a then vault.Angle = a; configDirty = true end
+            end
+            v = get("vd_gen"); if v ~= nil and bGeneratorESP ~= (v == true) then bGeneratorESP = v == true; configDirty = true end
+            v = get("vd_kicked"); if v ~= nil and bKickedColor ~= (v == true) then bKickedColor = v == true; configDirty = true end
+            v = get("vd_pal"); if v ~= nil and bPalletESP ~= (v == true) then bPalletESP = v == true; configDirty = true end
+            v = get("vd_win"); if v ~= nil and bWindowESP ~= (v == true) then bWindowESP = v == true; configDirty = true end
+            v = get("vd_trap"); if v ~= nil and bTrapESP ~= (v == true) then bTrapESP = v == true; configDirty = true end
+            v = get("vd_zombie"); if v ~= nil and bZombieESP ~= (v == true) then bZombieESP = v == true; configDirty = true end
+            v = get("vd_gift_esp"); if v ~= nil and bGiftESP ~= (v == true) then bGiftESP = v == true; configDirty = true end
+            v = get("vd_hud"); if v ~= nil and bInfoHud ~= (v == true) then bInfoHud = v == true; configDirty = true end
+            v = get("vd_gen_eta"); if v ~= nil and bGenRepairEta ~= (v == true) then bGenRepairEta = v == true; configDirty = true end
+            v = get("vd_dagger2"); if v ~= nil and bDaggerTrajectory ~= (v == true) then bDaggerTrajectory = v == true; configDirty = true end
+        end
+        if veilKbWidget then
+            local k = ToVK(veilKbWidget:GetKey())
+            if k ~= savedKeys.veil then savedKeys.veil = k; configDirty = true end
+        end
+        if vaultKbWidget then
+            local k = ToVK(vaultKbWidget:GetKey())
+            if k ~= savedKeys.vault then savedKeys.vault = k; configDirty = true end
+        end
+        if giftKbWidget then
+            local k = ToVK(giftKbWidget:GetKey())
+            if k ~= savedKeys.gift then savedKeys.gift = k; configDirty = true end
+        end
+        if configDirty then SaveConfig() end
+    end
+
+    UI.AddTab(UI_TAB_NAME, function(tab)
+        -- LEFT COLUMN
+        local main = tab:Section("Main", "Left")
+        main:Toggle("vd_crouch2", "Auto crouch (Abysswalker)", bAutoCrouch, cbAutoCrouch)
+        main:Toggle("vd_blind", "Hide flashlight blind", world.Blind.Enabled, cbBlind)
+        main:Toggle("vd_gift_bind", "Gift ESP bind", true)
+        giftKbWidget = main:Keybind("vd_gift_kb", savedKeys.gift, "click")
+        if not keysApplied.gift then keysApplied.gift = true; giftKbWidget:SetKey(savedKeys.gift) end
+
+        local skillSec = tab:Section("Skill check", "Left")
+        skillSec:Toggle("vd_skill", "Auto skill check", bAutoSkillCheck, cbSkillCheck)
+        skillSec:Toggle("vd_skill_rand", "Random delay (15-50ms)", bSkillRandomDelay, cbSkillRand)
+        if not bSkillRandomDelay then
+            skillSec:SliderInt("vd_skill_delay", "Skill check delay (ms)", 0, 100, math.floor(bSkillFixedDelay * 1000 + 0.5), cbSkillDelay)
+        end
+
+        local aimSec = tab:Section("Veil aimbot", "Left")
+        aimSec:Toggle("vd_veil_aim", "Aimbot", world.VeilAim.Enabled, cbVeilAim)
+        veilKbWidget = aimSec:Keybind("vd_veil_kb", savedKeys.veil, "hold")
+        if not keysApplied.veil then keysApplied.veil = true; veilKbWidget:SetKey(savedKeys.veil) end
+        aimSec:SliderInt("vd_veil_fov", "Aimbot FOV", 5, 180, world.VeilAim.Fov, cbVeilFov)
+        aimSec:SliderFloat("vd_veil_aimspeed", "Aimbot speed", 0.05, 1.0, world.VeilAim.Speed, "%.2f", cbVeilSpeed)
+        aimSec:Toggle("vd_veil_xhair", "Veil crosshair", bVeilCrosshair, cbVeilXhair)
+        aimSec:ColorPicker("vd_veil_xhair_col", crosshairColor.R, crosshairColor.G, crosshairColor.B, 1, cbVeilXhairCol)
+
+        local vaultSec = tab:Section("Fast vault", "Left")
+        if vault.Ready then
+            local uv = UI.GetValue("vd_vault")
+            if uv ~= nil then vault.Enabled = (uv == true) end
+        end
+        if vault.Scanning then
+            vaultSec:Text("Status: Scanning...")
+        elseif not vault.Ready then
+            vaultSec:Text("Status: Not scanned")
+        elseif vault.Enabled then
+            vaultSec:Text("Status: ON")
+        else
+            vaultSec:Text("Status: OFF")
+        end
+        vaultSec:Toggle("vd_vault", "Always fast vault", vault.Enabled, cbVault)
+        vaultKbWidget = vaultSec:Keybind("vd_vault_kb", savedKeys.vault, "click")
+        if not keysApplied.vault then keysApplied.vault = true; vaultKbWidget:SetKey(savedKeys.vault) end
+        vaultSec:SliderInt("vd_vault_angle", "Approach angle", 0, 180, vault.Angle, cbVaultAngle)
+
+        local ctrlSec = tab:Section("Script", "Left")
+        ctrlSec:Button("Unload", cbUnload)
+
+        -- RIGHT COLUMN
+        local esp = tab:Section("ESP", "Right")
+        esp:Toggle("vd_gen", "Generator ESP", bGeneratorESP, cbGenESP)
+        esp:ColorPicker2("vd_gen_col", {generatorColor.R, generatorColor.G, generatorColor.B, 1}, "vd_gen_done", {completedColor.R, completedColor.G, completedColor.B, 1}, cbGenColors)
+        esp:Toggle("vd_kicked", "Kicked generator color", bKickedColor, cbKicked)
+        esp:ColorPicker("vd_kicked_col", regressingColor.R, regressingColor.G, regressingColor.B, 1, cbKickedColor)
+        esp:Toggle("vd_pal", "Pallet ESP", bPalletESP, cbPalESP)
+        esp:ColorPicker("vd_pal_col", palletColor.R, palletColor.G, palletColor.B, 1, cbPalColor)
+        esp:Toggle("vd_win", "Window ESP", bWindowESP, cbWinESP)
+        esp:ColorPicker("vd_win_col", windowColor.R, windowColor.G, windowColor.B, 1, cbWinColor)
+        esp:Toggle("vd_trap", "Bear trap ESP", bTrapESP, cbTrapESP)
+        esp:ColorPicker("vd_trap_col", trapColor.R, trapColor.G, trapColor.B, 1, cbTrapColor)
+        esp:Toggle("vd_zombie", "Cure zombie skeleton ESP", bZombieESP, cbZombieESP)
+        esp:ColorPicker("vd_zombie_col", zombieColor.R, zombieColor.G, zombieColor.B, 1, cbZombieColor)
+        esp:Toggle("vd_gift_esp", "Gift ESP", bGiftESP, cbGiftESP)
+        esp:ColorPicker("vd_gift_col", giftColor.R, giftColor.G, giftColor.B, 1, cbGiftColor)
+
+        local hudSec = tab:Section("HUD", "Right")
+        hudSec:Toggle("vd_hud", "Info HUD", bInfoHud, cbInfoHud)
+        hudSec:Toggle("vd_gen_eta", "Generator repair timer", bGenRepairEta, cbGenEta)
+        hudSec:Toggle("vd_dagger2", "Veil dagger trajectory", bDaggerTrajectory, cbDagger)
+        hudSec:ColorPicker2("vd_dagger_start", {daggerColor.R, daggerColor.G, daggerColor.B, 1}, "vd_dagger_end", {daggerEndColor.R, daggerEndColor.G, daggerEndColor.B, 1}, cbDaggerColors)
+    end)
 else
-    print("[MatchaVD] UI library failed to load, running without a menu")
+    print("[MatchaVD] UI Binding unavailable, running without menu")
 end
 
-local lastRenderAt = 0
-_G.MatchaVDConnection = RunService.RenderStepped:Connect(function()
+-- Render connection (uncapped 1:1 RenderStepped lockstep for 240/270+ Hz smoothness)
+local renderConn = RunService.RenderStepped:Connect(function()
     if not Running() then return end
-    local now = os.clock()
-    if now - lastRenderAt < 1 / 120 then return end
-    lastRenderAt = now
+    if PollVaultKey then PollVaultKey() end
     Render()
 end)
+connections[#connections + 1] = renderConn
+_G.MatchaVDConnection = renderConn
 
 print("[MatchaVD] loaded")
-
-else
-    print("Not in Violence District")
-end
