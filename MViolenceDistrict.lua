@@ -73,6 +73,8 @@ local bGiftESP = false
 local bGiftArrows = true
 local bSkillRandomDelay = true
 local bSkillFixedDelay = 0
+local skillHistory = {}
+local skillHistoryCount = 0
 
 local highlightDistance = 1000
 local highlightDistanceSq = highlightDistance * highlightDistance
@@ -226,7 +228,7 @@ local activeAnimationsOffset = 2368
 local trackAnimationOffset = 160
 local animationIdOffset = 168
 local animVerified = false
-local VerifyAnimationOffset, ReadAnimationId, ClearAnimCache
+local VerifyAnimationOffset, ReadAnimationId
 
 do
     local okVersion, version = pcall(getrbxversion)
@@ -255,11 +257,6 @@ do
     end
 
     local animIdCache = {}
-    local nextVerifyScan = 0
-
-    ClearAnimCache = function()
-        table.clear(animIdCache)
-    end
 
     local function ValidAnimationChain(animator, offset)
         local head = memory_read("uintptr_t", animator + offset)
@@ -275,14 +272,11 @@ do
     end
 
     VerifyAnimationOffset = function(animator)
-        if animVerified or not Valid(animator) then return end
+        if animVerified then return end
         if activeAnimationsOffset and ValidAnimationChain(animator, activeAnimationsOffset) then
             animVerified = true
             return
         end
-        local now = tick()
-        if now < nextVerifyScan then return end
-        nextVerifyScan = now + 1.5
         for offset = 0, 0x1000, 8 do
             if ValidAnimationChain(animator, offset) then
                 activeAnimationsOffset = offset
@@ -320,25 +314,26 @@ end
 
 function guard.Problem()
     if game.JobId ~= guard.JobId then return "JobId changed" end
-    local addrs = guard.Addresses
-    local wsAddr = workspace and workspace.Address
-    if not Valid(wsAddr) or wsAddr ~= addrs.Workspace then return "Workspace rebuilt" end
-    local plAddr = Players and Players.Address
-    if not Valid(plAddr) or plAddr ~= addrs.Players then return "Players rebuilt" end
-    local rsAddr = RunService and RunService.Address
-    if not Valid(rsAddr) or rsAddr ~= addrs.RunService then return "RunService rebuilt" end
-    local lpAddr = LocalPlayer and LocalPlayer.Address
-    if not Valid(lpAddr) or lpAddr ~= addrs.LocalPlayer then return "LocalPlayer rebuilt" end
-    guard.CamTick = (guard.CamTick or 0) + 1
-    if guard.CamTick % 4 == 0 and not workspace.CurrentCamera then return "CurrentCamera missing" end
+    local current = {
+        Workspace = workspace,
+        Players = game:GetService("Players"),
+        RunService = game:GetService("RunService"),
+    }
+    current.LocalPlayer = current.Players and current.Players.LocalPlayer
+    for name, start in pairs(guard.Addresses) do
+        local object = current[name]
+        local address = object and object.Address
+        if not Valid(address) then return name .. " invalid" end
+        if address ~= start then return name .. " rebuilt" end
+    end
+    if not workspace.CurrentCamera then return "CurrentCamera missing" end
     return nil
 end
 
-local ReleaseCrouch, SaveOnUnload
+local ReleaseCrouch
 function guard.Unload(reason)
     if _G.MatchaVDRunId == runId then _G.MatchaVDRunId = nil end
     if _G.MatchaVDUnload == guard.Unload then _G.MatchaVDUnload = nil end
-    if SaveOnUnload then pcall(SaveOnUnload) end
     for i = 1, #connections do
         pcall(connections[i].Disconnect, connections[i])
     end
@@ -401,14 +396,8 @@ local world = {
     NextRefresh = 0,
     NextKillerType = 0,
     KillerType = "",
-    KillerAddr = nil,
     GiftCount = 0,
     HasRisingGen = false,
-    Camera = nil,
-    NextCamera = 0,
-    PlayerCache = {},
-    PlayerList = {},
-    Version = 0,
     VeilAim = {
         Enabled = false,
         Fov = 30,
@@ -417,16 +406,6 @@ local world = {
         XColor = Color3.fromRGB(255, 60, 60),
     },
 }
-
-function world.GetCamera(now)
-    local cam = world.Camera
-    if not cam or now >= world.NextCamera then
-        cam = workspace.CurrentCamera
-        world.Camera = cam
-        world.NextCamera = now + 0.5
-    end
-    return cam
-end
 
 local function TeamName(player)
     local team = player and player.Team
@@ -486,7 +465,7 @@ end
 local trackers, windowList, GeneratorColor, StepTrackersAndWindows, ResetAllMapTrackers
 do
     local palletNearDistSq = 150 * 150
-    local progressPollInterval = 0.75
+    local progressPollInterval = 0.5
     local progressStateTime = 1.5
     local palletSize = Vector3.new(6.0, 7.4, 1.3)
     local generatorSize = Vector3.new(8.19, 5.24, 5.10)
@@ -574,7 +553,7 @@ local function ReadEntries(tracker)
         end
     end
     local main = tracker.Extra and tracker.Map and tracker.Map:FindFirstChild("main")
-    if main and main.Address ~= tracker.Address then
+    if main and main ~= tracker.Folder then
         local sub = main:GetChildren()
         for s = 1, #sub do
             if sub[s].Name == tracker.Child then children[#children + 1] = sub[s] end
@@ -621,12 +600,13 @@ end
 local survX, survY, survZ = {}, {}, {}
 local function CollectSurvivors()
     local n = 0
-    local list = world.PlayerList
-    for i = 1, #list do
-        local pEntry = list[i]
-        if pEntry.Team == "Survivors" and pEntry.Root then
-            local ok, p = pcall(ReadPartPos, pEntry.Root)
-            if ok and p then
+    for _, plr in Players:GetPlayers() do
+        local tm = plr.Team
+        if tm and tm.Name == "Survivors" then
+            local ch = plr.Character
+            local rt = ch and ch:FindFirstChild("HumanoidRootPart")
+            local p = rt and rt.Position
+            if p then
                 n += 1
                 survX[n], survY[n], survZ[n] = p.X, p.Y, p.Z
             end
@@ -639,80 +619,71 @@ local function UpdateGenerators(now)
     local survCount = nil
     local anyRising = false
     for _, entry in pairs(trackers.Generators.Entries) do
-        if now >= entry.NextPoll then
-            entry.NextPoll = now + (if entry.Completed then 2.5 else progressPollInterval)
+        if not entry.Completed and now >= entry.NextPoll then
+            entry.NextPoll = now + progressPollInterval
             local progress = tonumber(ReadAttribute(entry.Model, "RepairProgress"))
             if progress then
-                if entry.Completed and progress < 100 then
-                    entry.Completed = false
+                local regressing = ReadAttribute(entry.Model, "Regressing")
+                if progress < 100 and (regressing == true or regressing == "true") then
+                    entry.FallingUntil = now + progressStateTime
                 end
-                if not entry.Completed then
-                    local last = entry.Progress
-                    local dt = entry.LastPollAt and (now - entry.LastPollAt) or 0
-                    entry.LastPollAt = now
-                    if progress > 0 and progress < 100 and (not last or progress <= last + 0.01) and now >= (entry.NextRegressCheck or 0) then
-                        local regressing = ReadAttribute(entry.Model, "Regressing")
-                        if regressing == nil then
-                            entry.NextRegressCheck = now + 2.5
-                        elseif regressing == true or regressing == "true" then
-                            entry.FallingUntil = now + progressStateTime
+                local dt = entry.LastPollAt and (now - entry.LastPollAt) or 0
+                entry.LastPollAt = now
+                local last = entry.Progress
+                if last and progress > last + 0.01 then
+                    entry.RisingUntil = now + progressStateTime
+                    local samples = entry.Samples or {}
+                    local delta = progress - last
+                    if dt > 0.1 and delta > 2.2 then
+                        for i = 1, #samples do samples[i].Progress += delta end
+                    end
+                    samples[#samples + 1] = {Time = now, Progress = progress}
+                    while #samples > 14 or (#samples > 2 and now - samples[1].Time > 7.5) do
+                        table.remove(samples, 1)
+                    end
+                    entry.Samples = samples
+                    if #samples >= 2 then
+                        local span = samples[#samples].Time - samples[1].Time
+                        local gained = samples[#samples].Progress - samples[1].Progress
+                        if span >= 1 and gained > 0.2 then
+                            entry.RepairRate = gained / span
                         end
                     end
-                    if last and progress > last + 0.01 then
-                        entry.RisingUntil = now + progressStateTime
-                        local samples = entry.Samples or {}
-                        local delta = progress - last
-                        if dt > 0.1 and delta > 2.2 then
-                            for i = 1, #samples do samples[i].Progress += delta end
-                        end
-                        samples[#samples + 1] = {Time = now, Progress = progress}
-                        while #samples > 14 or (#samples > 2 and now - samples[1].Time > 7.5) do
-                            table.remove(samples, 1)
-                        end
-                        entry.Samples = samples
-                        if #samples >= 2 then
-                            local span = samples[#samples].Time - samples[1].Time
-                            local gained = samples[#samples].Progress - samples[1].Progress
-                            if span >= 1 and gained > 0.2 then
-                                entry.RepairRate = gained / span
-                            end
-                        end
-                    elseif last and progress < last - 0.01 then
-                        entry.FallingUntil = now + progressStateTime
-                        entry.RepairRate, entry.EtaEnd, entry.Samples = nil, nil, nil
+                elseif last and progress < last - 0.01 then
+                    entry.FallingUntil = now + progressStateTime
+                    entry.RepairRate, entry.EtaEnd, entry.Samples = nil, nil, nil
+                end
+                entry.Progress = progress
+                local pct = math.floor(progress)
+                if entry.Pct ~= pct or entry.Text == "" then
+                    entry.Pct = pct
+                    entry.Text = tostring(pct) .. "%"
+                end
+                if progress >= 100 then
+                    entry.Completed, entry.Pct, entry.Text, entry.State, entry.Repairers, entry.Eta, entry.EtaEnd, entry.Samples = true, 100, "100%", "Done", 0, nil, nil, nil
+                elseif now < entry.FallingUntil then
+                    entry.State = "Falling"
+                    entry.Repairers, entry.Eta, entry.EtaEnd = 0, nil, nil
+                elseif now < entry.RisingUntil then
+                    entry.State = "Rising"
+                    if not survCount then survCount = CollectSurvivors() end
+                    local c = 0
+                    local px, py, pz = entry.Pose.CX, entry.Pose.CY, entry.Pose.CZ
+                    for i = 1, survCount do
+                        local dx, dy, dz = survX[i] - px, survY[i] - py, survZ[i] - pz
+                        if dx * dx + dy * dy + dz * dz <= 81 then c += 1 end
                     end
-                    entry.Progress = progress
-                    local pct = math.floor(progress)
-                    if entry.Pct ~= pct or entry.Text == "" then
-                        entry.Pct = pct
-                        entry.Text = tostring(pct) .. "%"
-                    end
-                    if progress >= 100 then
-                        entry.Completed, entry.Pct, entry.Text, entry.State, entry.Repairers, entry.Eta, entry.EtaEnd, entry.Samples = true, 100, "100%", "Done", 0, nil, nil, nil
-                    elseif now < entry.FallingUntil then
-                        entry.State = "Falling"
-                        entry.Repairers, entry.Eta, entry.EtaEnd = 0, nil, nil
-                    elseif now < entry.RisingUntil then
-                        entry.State = "Rising"
-                        if not survCount then survCount = CollectSurvivors() end
-                        local c = 0
-                        local px, py, pz = entry.Pose.CX, entry.Pose.CY, entry.Pose.CZ
-                        for i = 1, survCount do
-                            local dx, dy, dz = survX[i] - px, survY[i] - py, survZ[i] - pz
-                            if dx * dx + dy * dy + dz * dz <= 81 then c += 1 end
-                        end
-                        entry.Repairers = math.clamp(c, 1, 3)
-                        if entry.RepairRate and entry.RepairRate > 0.05 then
-                            local targetEnd = now + (100 - progress) / entry.RepairRate
-                            entry.EtaEnd = entry.EtaEnd and (entry.EtaEnd * 0.75 + targetEnd * 0.25) or targetEnd
-                            entry.Eta = math.max(1, math.ceil(entry.EtaEnd - now))
-                        else
-                            entry.Eta, entry.EtaEnd = nil, nil
-                        end
+                    entry.Repairers = math.clamp(c, 1, 3)
+                    if entry.RepairRate and entry.RepairRate > 0.05 then
+                        local targetEnd = now + (100 - progress) / entry.RepairRate
+                        entry.EtaEnd = entry.EtaEnd and (entry.EtaEnd * 0.75 + targetEnd * 0.25) or targetEnd
+                        entry.Eta = math.max(1, math.ceil(entry.EtaEnd - now))
                     else
-                        entry.State = nil
-                        entry.Repairers, entry.RepairRate, entry.Eta, entry.EtaEnd, entry.Samples = 0, nil, nil, nil, nil
+                        entry.Eta, entry.EtaEnd = nil, nil
                     end
+                else
+                    entry.State = nil
+                    entry.Repairers, entry.RepairRate, entry.Eta, entry.EtaEnd, entry.Samples = 0, nil, nil, nil, nil
                 end
             end
         end
@@ -733,30 +704,27 @@ local function UpdatePallets(now)
     if not frame.Ready then return end
     local fpx, fpy, fpz = frame.PX, frame.PY, frame.PZ
     for _, entry in pairs(trackers.Pallets.Entries) do
-        if now >= entry.NextPoll then
+        if not entry.Hidden and now >= entry.NextPoll then
             local ip = entry.IntactPose
             local dx, dy, dz = ip.CX - fpx, ip.CY - fpy, ip.CZ - fpz
-            entry.NextPoll = now + (if entry.Hidden then 2.5 elseif dx * dx + dy * dy + dz * dz < palletNearDistSq then palletPollInterval else 1)
+            entry.NextPoll = now + (if dx * dx + dy * dy + dz * dz < palletNearDistSq then palletPollInterval else 1)
             local transparency = entry.Part.Transparency
+            local canCollide = entry.Part.CanCollide
             if transparency == nil or transparency > 0.99 then
                 entry.Hidden = true
-            else
-                entry.Hidden = false
-                local canCollide = entry.Part.CanCollide
-                if canCollide ~= nil then
-                    local dropped = not canCollide
-                    if dropped == entry.Dropped then
-                        entry.Pending = 0
-                    else
-                        entry.Pending += 1
-                        if entry.Pending >= 2 then
-                            entry.Dropped, entry.Pending = dropped, 0
-                            if dropped then
-                                entry.BrokenPose = entry.BrokenPose or PartPose(entry.BrokenPart, palletSize)
-                                entry.Pose = entry.BrokenPose or entry.IntactPose
-                            else
-                                entry.Pose = entry.IntactPose
-                            end
+            elseif canCollide ~= nil then
+                local dropped = not canCollide
+                if dropped == entry.Dropped then
+                    entry.Pending = 0
+                else
+                    entry.Pending += 1
+                    if entry.Pending >= 2 then
+                        entry.Dropped, entry.Pending = dropped, 0
+                        if dropped then
+                            entry.BrokenPose = entry.BrokenPose or PartPose(entry.BrokenPart, palletSize)
+                            entry.Pose = entry.BrokenPose or entry.IntactPose
+                        else
+                            entry.Pose = entry.IntactPose
                         end
                     end
                 end
@@ -984,40 +952,31 @@ end
     end
 end
 
--- Camera projection cache (cached camera pointer, throttled FOV/Viewport, VisualEngine WorldToScreen fast-path)
+-- Camera projection cache (every-frame FOV sync + VisualEngine WorldToScreen fast-path)
 local function UpdateCamera(now)
-    local camera = world.GetCamera(now)
+    local camera = workspace.CurrentCamera
     if not camera then
-        frame.Ready, frame.Camera, frame.CF = false, nil, nil
+        frame.Ready = false
         return
     end
     local cf = camera.CFrame
-    if not cf then
-        frame.Ready, frame.CF = false, nil
-        return
-    end
     local pos, look, right, up = cf.Position, cf.LookVector, cf.RightVector, cf.UpVector
     local px, py, pz = pos.X, pos.Y, pos.Z
     if px ~= px or py ~= py or pz ~= pz or math.abs(px) > 1e6 or math.abs(py) > 1e6 or math.abs(pz) > 1e6 or math.abs(look.Magnitude - 1) > 0.01 then
         frame.Ready = false
         return
     end
-    frame.Camera, frame.CF, frame.Pos, frame.Look = camera, cf, pos, look
     frame.PX, frame.PY, frame.PZ = px, py, pz
     frame.LX, frame.LY, frame.LZ = look.X, look.Y, look.Z
     frame.RX, frame.RY, frame.RZ = right.X, right.Y, right.Z
     frame.UX, frame.UY, frame.UZ = up.X, up.Y, up.Z
     if not frame.NextLens or now >= frame.NextLens then
-        frame.NextLens = now + 0.25
+        frame.NextLens = now + 0.2
         local viewport = camera.ViewportSize
         frame.Width, frame.Height = viewport.X, viewport.Y
         frame.HalfWidth, frame.HalfHeight = viewport.X * 0.5, viewport.Y * 0.5
     end
-    local fov = frame.LastFov
-    if not fov or not frame.NextFov or now >= frame.NextFov then
-        frame.NextFov = now + 0.1
-        fov = camera.FieldOfView
-    end
+    local fov = camera.FieldOfView
     if fov ~= frame.LastFov or frame.HalfHeight ~= frame.LastHalfH or frame.HalfWidth ~= frame.LastHalfW then
         frame.LastHalfW = frame.HalfWidth
         frame.LastFov, frame.LastHalfH = fov, frame.HalfHeight
@@ -1333,8 +1292,8 @@ do
     local crouching = false
     local heldKey = nil
     local cachedKey, cachedToggle, nextKeyRead = 0xA2, false, 0
-    local hasRetro, nextRetroRead = false, 0
-    local killerAnimator, killerTracks, crouchEnds = nil, nil, 0
+    local killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
+    local nextRefresh = 0
 
     local keyNames = {
         LeftControl = 0xA2, RightControl = 0xA3, LeftShift = 0xA0, RightShift = 0xA1,
@@ -1345,16 +1304,10 @@ do
 
     local function CrouchSettings(now)
         if now >= nextKeyRead then
-            nextKeyRead = now + 5.0
+            nextKeyRead = now + 1
             local name = LocalPlayer and LocalPlayer:GetAttribute("kb_crouch")
             if type(name) ~= "string" or name == "" then name = "LeftControl" end
-            if name == "LeftControl" then
-                if now >= nextRetroRead then
-                    nextRetroRead = now + 15.0
-                    hasRetro = (LocalPlayer and LocalPlayer:GetAttribute("RetroShoulder") ~= nil) or false
-                end
-                if hasRetro then name = "C" end
-            end
+            if name == "LeftControl" and LocalPlayer and LocalPlayer:GetAttribute("RetroShoulder") ~= nil then name = "C" end
             cachedKey = keyNames[name] or 0xA2
             cachedToggle = LocalPlayer and LocalPlayer:GetAttribute("crouchtoggle") == true or false
         end
@@ -1377,6 +1330,27 @@ do
         crouching, heldKey = false, nil
     end
 
+    local function RefreshKillerAnimator()
+        local kChar = world.KillerCharacter
+        if not kChar then
+            killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
+            return
+        end
+        local hum = kChar:FindFirstChild("Humanoid")
+        local anim = hum and hum:FindFirstChild("Animator")
+        local root = kChar:FindFirstChild("HumanoidRootPart")
+        if anim and root then
+            local addr = anim.Address
+            if addr ~= killerAnimator then
+                killerAnimator, killerTracks = addr, nil
+            end
+            killerRoot = root
+            if not animVerified then VerifyAnimationOffset(addr) end
+        else
+            killerAnimator, killerRoot, killerTracks = nil, nil, nil
+        end
+    end
+
     local lastCrouchTick = 0
     local wasEnabled = false
     connections[#connections + 1] = RunService.Heartbeat:Connect(function()
@@ -1384,16 +1358,12 @@ do
             if wasEnabled then
                 wasEnabled = false
                 ReleaseCrouch()
-                killerAnimator, killerTracks, crouchEnds = nil, nil, 0
+                killerAnimator, killerRoot, killerTracks, crouchEnds = nil, nil, nil, 0
             end
             return
         end
         wasEnabled = true
-        if not Running() then return end
-        if not isrbxactive() then
-            if crouching then ReleaseCrouch() end
-            return
-        end
+        if not Running() or not isrbxactive() then return end
         local now = tick()
         if now - lastCrouchTick < 1 / 30 then return end
         lastCrouchTick = now
@@ -1403,12 +1373,9 @@ do
             crouchEnds = 0
             return
         end
-        local animAddr = world.KillerAnimator
-        if animAddr ~= killerAnimator then
-            killerAnimator, killerTracks = animAddr, nil
-        end
-        if killerAnimator and not animVerified then
-            VerifyAnimationOffset(killerAnimator)
+        if now >= nextRefresh then
+            nextRefresh = now + 0.5
+            RefreshKillerAnimator()
         end
         if killerAnimator and activeAnimationsOffset then
             local head = memory_read("uintptr_t", killerAnimator + activeAnimationsOffset)
@@ -1435,7 +1402,6 @@ do
         end
 
         local shouldCrouch = false
-        local killerRoot = world.KillerRoot
         if now < crouchEnds and killerRoot and world.LocalRoot then
             local kp, lp = killerRoot.Position, world.LocalRoot.Position
             if kp and lp then
@@ -1455,7 +1421,7 @@ do
 end
 
 -- Veil Dagger Trajectory & Aimbot
-local UpdateDaggerAim, RenderDaggerTrajectory, RebuildDaggerGradient, WantDaggerWork
+local UpdateDaggerAim, RenderDaggerTrajectory, RebuildDaggerGradient
 do
     local aimAnimations = {
         ["77303734522729"] = "Hold",
@@ -1492,7 +1458,7 @@ do
     local daggerLag = 0.0375
     local aimTimeout = 1
     local daggerHeight = 1.6
-    local daggerStep = 0.06
+    local daggerStep = 0.04
     local daggerMaxTime = 6
     local daggerMaxDrop = 80
     local groundOffset = 3
@@ -1502,28 +1468,12 @@ do
     local hitRadiusSq = 1.8 * 1.8
     local legHalfHeight = 1
     local headTop = 1
-    local hitSamples = 3
+    local hitSamples = 4
 
     local throwers, targets, motions = {}, {}, {}
     local ownRoot, ownIsSurvivor
-    local lastWorldVersion = -1
-    local nextTargetPosAt = 0
-    local nextArcHitAt = 0
-    local cachedSpearMode, cachedSpearEquipped = false, false
-    local nextSpearModeAt, nextSpearEquipAt = 0, 0
-    local spearEquipMissing = false
-    local lastKillerAddr = nil
-    local arcX, arcY, arcZ = table.create(120), table.create(120), table.create(120)
-
-    WantDaggerWork = function()
-        local kType = world.KillerType
-        local maybeVeil = kType == "Veil" or (kType == "" and world.KillerCharacter ~= nil)
-        if not maybeVeil then return false end
-        if world.LocalTeam == "Killer" then
-            return bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and kType == "Veil")
-        end
-        return bDaggerTrajectory
-    end
+    local nextRefresh = 0
+    local arcX, arcY, arcZ = table.create(160), table.create(160), table.create(160)
 
     local function LerpColor(a, b, t)
         return Color3.new(a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t)
@@ -1542,48 +1492,51 @@ do
     end
     RebuildDaggerGradient()
 
-    local function SyncFromWorld()
-        lastWorldVersion = world.Version
+    local function AnimatorOf(character)
+        local humanoid = character and character:FindFirstChild("Humanoid")
+        local animator = humanoid and humanoid:FindFirstChild("Animator")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if animator and root then return animator.Address, root end
+        return nil
+    end
+
+    local function Refresh()
         local states = {}
         for i = 1, #throwers do states[throwers[i].Animator] = throwers[i].State end
         local list, roots, newMotions = {}, {}, {}
-        local localTeam = world.LocalTeam
-        ownRoot, ownIsSurvivor = world.LocalRoot, localTeam == "Survivors"
-        if world.LocalAnimator and ownRoot and localTeam == "Killer" then
-            list[#list + 1] = {Animator = world.LocalAnimator, Root = ownRoot, IsLocal = true, State = states[world.LocalAnimator] or {}}
+        local localTeam = TeamName(LocalPlayer)
+        local animator, root = AnimatorOf(LocalPlayer.Character)
+        ownRoot, ownIsSurvivor = root, localTeam == "Survivors"
+        if animator and localTeam == "Killer" then
+            list[#list + 1] = {Animator = animator, Root = root, IsLocal = true, State = states[animator] or {}}
         end
-        local plist = world.PlayerList
-        for i = 1, #plist do
-            local entry = plist[i]
-            if not entry.IsLocal then
-                local team = entry.Team
-                local otherAnimator, otherRoot = entry.Animator, entry.Root
-                if team and team ~= "Spectator" and otherAnimator and otherRoot and entry.RootAddr then
-                    if team == "Survivors" then
-                        local hum = entry.Humanoid
-                        local hp = hum and hum.Health
-                        if not hp or hp > 0 then
-                            local id = entry.RootAddr
-                            local motion = motions[id] or {VX = 0, VY = 0, VZ = 0}
-                            newMotions[id] = motion
-                            roots[#roots + 1] = {
-                                Team = team,
-                                Motion = motion,
-                                Root = otherRoot,
-                                RootAddr = id,
-                                Head = entry.Head or otherRoot,
-                                LeftLeg = entry.LeftLeg or otherRoot,
-                                RightLeg = entry.RightLeg or otherRoot,
-                            }
+        for _, player in Players:GetPlayers() do
+            if player ~= LocalPlayer then
+                local team = TeamName(player)
+                if team and team ~= "Spectator" then
+                    local character = player.Character
+                    local otherAnimator, otherRoot = AnimatorOf(character)
+                    if otherAnimator then
+                        local id = otherRoot.Address
+                        local motion = motions[id] or {VX = 0, VY = 0, VZ = 0}
+                        newMotions[id] = motion
+                        roots[#roots + 1] = {
+                            Team = team,
+                            Motion = motion,
+                            Root = otherRoot,
+                            RootAddr = id,
+                            Head = character:FindFirstChild("Head") or otherRoot,
+                            LeftLeg = character:FindFirstChild("Left Leg") or otherRoot,
+                            RightLeg = character:FindFirstChild("Right Leg") or otherRoot,
+                        }
+                        if team == "Killer" then
+                            list[#list + 1] = {Animator = otherAnimator, Root = otherRoot, State = states[otherAnimator] or {}}
                         end
-                    elseif team == "Killer" then
-                        list[#list + 1] = {Animator = otherAnimator, Root = otherRoot, State = states[otherAnimator] or {}}
                     end
                 end
             end
         end
         throwers, targets, motions = list, roots, newMotions
-        nextTargetPosAt = 0
     end
 
     local function UpdateAimState(state, animator, now)
@@ -1627,7 +1580,7 @@ do
             motion.VX, motion.VY, motion.VZ = 0, 0, 0
             return
         end
-        if dt < 0.045 then return end
+        if dt < 0.05 then return end
         local dx, dy, dz = px - motion.LX, py - motion.LY, pz - motion.LZ
         if dx * dx + dy * dy + dz * dz > 0.0009 then
             local invDt = 0.2 / dt
@@ -1645,8 +1598,8 @@ do
     local function DrawStraight(ox, oy, oz, fx, fy, fz, colors)
         local dx, dy, dz = fx - ox, fy - oy, fz - oz
         local previousX, previousY
-        for i = 0, 32 do
-            local fraction = i * 0.03125
+        for i = 0, 40 do
+            local fraction = i * 0.025
             local x, y = ProjectSmooth(ox + dx * fraction, oy + dy * fraction, oz + dz * fraction)
             if x and previousX then
                 DrawLine(previousX, previousY, x, y, colors[math.floor(fraction * gradientSteps)])
@@ -1771,7 +1724,7 @@ do
 
     local lastSteerAt = 0
     world.VeilAim.Steer = function(camera, position, look, want)
-        if look:Dot(want) > 0.999985 or not Running() then return end
+        if look:Dot(want) > 0.999999 or not Running() then return end
         local spd = world.VeilAim.Speed
         if spd >= 0.999 then
             camera.lookAt(position, position + want)
@@ -1811,43 +1764,21 @@ do
 
     local function TargetBody()
         if not frame.Ready then return nil end
-        local best, bestDistSq
-        local width, height = frame.Width, frame.Height
-        local halfW, halfH = frame.HalfWidth, frame.HalfHeight
+        local best, bestDistance
+        local width, halfW = frame.Width, frame.HalfWidth
         for i = 1, #targets do
             local target = targets[i]
             if target.HasPos then
-                local x, y = ProjectFast(target.PX, target.PY, target.PZ)
-                if x and y and x >= 0 and x <= width and y >= 0 and y <= height then
-                    local dx, dy = x - halfW, y - halfH
-                    local d2 = dx * dx + dy * dy
-                    if not bestDistSq or d2 < bestDistSq then
-                        best, bestDistSq = target, d2
+                local x = ProjectFast(target.PX, target.PY, target.PZ)
+                if x and x >= 0 and x <= width then
+                    local dist = math.abs(x - halfW)
+                    if not bestDistance or dist < bestDistance then
+                        best, bestDistance = target, dist
                     end
                 end
             end
         end
         return best
-    end
-
-    local function RefreshTargetPositions(now)
-        if now < nextTargetPosAt then return end
-        nextTargetPosAt = now + 0.033
-        for i = 1, #targets do
-            local target = targets[i]
-            local pos = target.Root.Position
-            local head, left, right = target.Head.Position, target.LeftLeg.Position, target.RightLeg.Position
-            if pos and head and left and right then
-                target.HasPos = true
-                target.PX, target.PY, target.PZ = pos.X, pos.Y, pos.Z
-                target.HX, target.HY, target.HZ = head.X, head.Y, head.Z
-                target.FX, target.FZ = (left.X + right.X) * 0.5, (left.Z + right.Z) * 0.5
-                target.Bottom = math.min(left.Y, right.Y) - legHalfHeight
-                UpdateMotion(target.Motion, pos.X, pos.Y, pos.Z, now)
-            else
-                target.HasPos = false
-            end
-        end
     end
 
     local function EnemyArc(thrower)
@@ -1866,14 +1797,15 @@ do
         local farthestSq = 0
         for i = 1, #targets do
             local t = targets[i]
-            if t.HasPos then
+            if t.Team == "Survivors" and t.HasPos then
                 local dx, dy, dz = t.PX - ox, t.PY - oy, t.PZ - oz
                 local d2 = dx * dx + dy * dy + dz * dz
                 if d2 > farthestSq then farthestSq = d2 end
             end
         end
-        if ownIsSurvivor and frame.Ready then
-            local dx, dy, dz = frame.PX - ox, frame.PY - oy, frame.PZ - oz
+        local ownPos = ownIsSurvivor and ownRoot and ownRoot.Position
+        if ownPos then
+            local dx, dy, dz = ownPos.X - ox, ownPos.Y - oy, ownPos.Z - oz
             local d2 = dx * dx + dy * dy + dz * dz
             if d2 > farthestSq then farthestSq = d2 end
         end
@@ -1884,73 +1816,44 @@ do
         thrower.HasLine = true
     end
 
-    local function UpdateSpearAttributes(now)
-        if world.KillerAddr ~= lastKillerAddr then
-            lastKillerAddr = world.KillerAddr
-            cachedSpearMode, cachedSpearEquipped = false, false
-            nextSpearModeAt, nextSpearEquipAt = 0, 0
-            spearEquipMissing = false
-        end
-        if world.LocalTeam ~= "Killer" or world.KillerType ~= "Veil" or not world.KillerCharacter then
-            cachedSpearMode, cachedSpearEquipped = false, false
-            return
-        end
-        if now >= nextSpearModeAt then
-            nextSpearModeAt = now + 0.15
-            cachedSpearMode = ReadAttribute(world.KillerCharacter, "spearmode") == true
-        end
-        if cachedSpearMode then
-            cachedSpearEquipped = true
-        elseif bVeilCrosshair and now >= nextSpearEquipAt then
-            local eq = ReadAttribute(world.KillerCharacter, "VeilSpearEquipped")
-            if eq == nil then
-                spearEquipMissing = true
-                cachedSpearEquipped = false
-                nextSpearEquipAt = now + 2.5
-            else
-                spearEquipMissing = false
-                cachedSpearEquipped = eq == true
-                nextSpearEquipAt = now + 0.4
-            end
-        elseif not bVeilCrosshair then
-            cachedSpearEquipped = false
-        end
-    end
-
     UpdateDaggerAim = function(now, reset)
-        if reset then
-            throwers, targets, motions = {}, {}, {}
-            lastWorldVersion = -1
-        end
-        if world.Version ~= lastWorldVersion then
-            SyncFromWorld()
+        if reset then throwers, targets, motions, nextRefresh = {}, {}, {}, 0 end
+        if now >= nextRefresh then
+            nextRefresh = NextSlot(now, 0.25)
+            Refresh()
+            now = tick()
         end
         if #throwers == 0 then return false end
-
+        for i = 1, #targets do
+            local target = targets[i]
+            local pos = target.Root.Position
+            local head, left, right = target.Head.Position, target.LeftLeg.Position, target.RightLeg.Position
+            if pos and head and left and right then
+                target.HasPos = true
+                target.PX, target.PY, target.PZ = pos.X, pos.Y, pos.Z
+                target.HX, target.HY, target.HZ = head.X, head.Y, head.Z
+                target.FX, target.FZ = (left.X + right.X) * 0.5, (left.Z + right.Z) * 0.5
+                target.Bottom = math.min(left.Y, right.Y) - legHalfHeight
+                UpdateMotion(target.Motion, pos.X, pos.Y, pos.Z, now)
+            else
+                target.HasPos = false
+            end
+        end
         local leftHeld = ismouse1pressed() == true
         UpdateCharge(now, leftHeld)
-        UpdateSpearAttributes(now)
-
-        local anyAiming = false
+        local isVeil = world.KillerType == "Veil" and world.KillerCharacter ~= nil
+        local spearMode = isVeil and ReadAttribute(world.KillerCharacter, "spearmode") == true
+        local spearEquipped = spearMode or (isVeil and ReadAttribute(world.KillerCharacter, "VeilSpearEquipped") == true)
         for i = 1, #throwers do
             local thrower = throwers[i]
             if not animVerified then VerifyAnimationOffset(thrower.Animator) end
             UpdateAimState(thrower.State, thrower.Animator, now)
             if thrower.IsLocal then
-                thrower.SpearEquipped = cachedSpearEquipped
-                thrower.Aiming = (thrower.State.Aiming == true and leftHeld) or cachedSpearMode
+                thrower.SpearEquipped = spearEquipped
+                thrower.Aiming = (thrower.State.Aiming == true and leftHeld) or spearMode
             else
-                thrower.Aiming = thrower.State.Aiming == true and bDaggerTrajectory
+                thrower.Aiming = thrower.State.Aiming == true
             end
-            if thrower.Aiming then anyAiming = true end
-        end
-
-        if anyAiming then
-            RefreshTargetPositions(now)
-        end
-
-        for i = 1, #throwers do
-            local thrower = throwers[i]
             local bodyTarget
             if thrower.IsLocal then
                 local aim = world.VeilAim
@@ -1978,22 +1881,24 @@ do
                 end
             end
             if thrower.Aiming then
-                if thrower.IsLocal and bDaggerTrajectory and now >= nextArcHitAt then
-                    nextArcHitAt = now + 0.05
+                if thrower.IsLocal then
+                    local camera = workspace.CurrentCamera
                     local target = bodyTarget or TargetBody()
                     local ownPos = ownRoot and ownRoot.Position
                     local endY = if target then target.Bottom elseif ownPos then ownPos.Y - groundOffset else nil
                     thrower.EndY = endY
-                    if frame.Ready then
+                    if camera then
+                        local cf = camera.CFrame
+                        local p, l = cf.Position, cf.LookVector
                         local spd = ChargeAt(now)
-                        thrower.Hit = ArcHits(frame.PX, frame.PY, frame.PZ, frame.LX * spd, frame.LY * spd, frame.LZ * spd, endY)
+                        thrower.Hit = ArcHits(p.X, p.Y, p.Z, l.X * spd, l.Y * spd, l.Z * spd, endY)
                     end
-                elseif not thrower.IsLocal then
+                else
                     EnemyArc(thrower)
                 end
             end
         end
-        return anyAiming or cachedSpearEquipped
+        return true
     end
 
     RenderDaggerTrajectory = function(now)
@@ -2012,11 +1917,12 @@ do
                         target.PX, target.PY, target.PZ = pos.X, pos.Y, pos.Z
                         target.HX, target.HY, target.HZ = head.X, head.Y, head.Z
                     end
-                    local camera, cf = frame.Camera, frame.CF
-                    if camera and cf then
+                    local camera = workspace.CurrentCamera
+                    if camera then
+                        local cf = camera.CFrame
                         local want = aim.Solve(cf, target, ChargeAt(now), aim.TargetLocked)
                         if want and aim.KeyHeld and aim.KeyHeld() then
-                            aim.Steer(camera, frame.Pos, frame.Look, want)
+                            aim.Steer(camera, cf.Position, cf.LookVector, want)
                         end
                     end
                 end
@@ -2049,6 +1955,7 @@ do
                     )
                 end
             elseif thrower.Aiming and bDaggerTrajectory then
+                EnemyArc(thrower)
                 if thrower.HasLine then
                     DrawStraight(thrower.OX, thrower.OY, thrower.OZ, thrower.FX, thrower.FY, thrower.FZ, gradient)
                 end
@@ -2057,114 +1964,26 @@ do
     end
 end
 
--- Unified world player & character cache (reuses resolved parts by Character.Address, zero redundant FindFirstChild)
+-- World player / killer refresh
 local function RefreshWorld(now)
-    local cache = world.PlayerCache
-    local seen = {}
-    local list = {}
-    local localAddr = LocalPlayer and LocalPlayer.Address
-    local plrs = Players:GetPlayers()
-    local killerEntry = nil
-    local localEntry = nil
-
-    for i = 1, #plrs do
-        local plr = plrs[i]
-        local pAddr = plr and plr.Address
-        if Valid(pAddr) then
-            seen[pAddr] = true
-            local entry = cache[pAddr]
-            if not entry then
-                entry = {Player = plr, PlayerAddr = pAddr, IsLocal = pAddr == localAddr, NextTeam = 0}
-                cache[pAddr] = entry
-            else
-                entry.Player = plr
-                entry.IsLocal = pAddr == localAddr
-            end
-            local ch = plr.Character
-            local cAddr = ch and ch.Address
-            if not Valid(cAddr) then
-                if entry.CharAddr ~= nil then
-                    entry.CharAddr, entry.Character, entry.Root, entry.RootAddr = nil, nil, nil, nil
-                    entry.Humanoid, entry.Animator, entry.Head, entry.LeftLeg, entry.RightLeg = nil, nil, nil, nil, nil
-                    entry.NextTeam = 0
-                end
-            elseif cAddr ~= entry.CharAddr then
-                entry.CharAddr = cAddr
-                entry.Character = ch
-                entry.NextTeam = 0
-                local root = ch:FindFirstChild("HumanoidRootPart")
-                local hum = ch:FindFirstChild("Humanoid")
-                local anim = hum and hum:FindFirstChild("Animator")
-                entry.Root = root
-                entry.RootAddr = root and root.Address
-                entry.Humanoid = hum
-                entry.Animator = anim and anim.Address
-                entry.Head = (root and ch:FindFirstChild("Head")) or root
-                entry.LeftLeg = (root and ch:FindFirstChild("Left Leg")) or root
-                entry.RightLeg = (root and ch:FindFirstChild("Right Leg")) or root
-            else
-                entry.Character = ch
-                if not entry.Root then
-                    local root = ch:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        entry.Root, entry.RootAddr = root, root.Address
-                        entry.Head = ch:FindFirstChild("Head") or root
-                        entry.LeftLeg = ch:FindFirstChild("Left Leg") or root
-                        entry.RightLeg = ch:FindFirstChild("Right Leg") or root
-                    end
-                end
-                if not entry.Animator then
-                    local hum = entry.Humanoid or ch:FindFirstChild("Humanoid")
-                    entry.Humanoid = hum
-                    local anim = hum and hum:FindFirstChild("Animator")
-                    entry.Animator = anim and anim.Address
-                end
-            end
-            if not entry.Team or now >= entry.NextTeam then
-                entry.Team = TeamName(plr)
-                entry.NextTeam = now + 1.0
-            end
-            if entry.IsLocal then localEntry = entry end
-            if entry.Team == "Killer" and not killerEntry then killerEntry = entry end
-            list[#list + 1] = entry
+    world.LocalTeam = TeamName(LocalPlayer)
+    local character = LocalPlayer.Character
+    world.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
+    local killerCharacter
+    for _, other in Players:GetPlayers() do
+        if TeamName(other) == "Killer" then
+            killerCharacter = other.Character
+            break
         end
     end
-
-    for pAddr in pairs(cache) do
-        if not seen[pAddr] then cache[pAddr] = nil end
-    end
-
-    world.PlayerList = list
-    world.Version += 1
-    world.LocalTeam = localEntry and localEntry.Team or TeamName(LocalPlayer)
-    world.LocalCharacter = localEntry and localEntry.Character
-    world.LocalRoot = localEntry and localEntry.Root
-    world.LocalAnimator = localEntry and localEntry.Animator
-
-    local killerCharacter = killerEntry and killerEntry.Character
-    local killerAddr = killerEntry and killerEntry.CharAddr
-    if killerAddr ~= world.KillerAddr then
-        world.KillerAddr = killerAddr
-        world.NextKillerType = 0
-        world.KillerTypeMisses = 0
-    end
+    if killerCharacter ~= world.KillerCharacter then world.NextKillerType = 0 end
     world.KillerCharacter = killerCharacter
-    world.KillerRoot = killerEntry and killerEntry.Root
-    world.KillerAnimator = killerEntry and killerEntry.Animator
+    world.KillerRoot = killerCharacter and killerCharacter:FindFirstChild("HumanoidRootPart")
     if not killerCharacter then
         world.KillerType = ""
     elseif now >= world.NextKillerType then
-        local raw = ReadAttribute(killerCharacter, "MorphedKiller")
-        if raw ~= nil and raw ~= "" then
-            world.KillerType = tostring(raw)
-            world.KillerTypeMisses = 0
-            world.NextKillerType = now + 2.5
-        else
-            world.KillerType = ""
-            local misses = (world.KillerTypeMisses or 0) + 1
-            world.KillerTypeMisses = misses
-            world.NextKillerType = now + (if misses >= 2 then 4.0 else 1.5)
-        end
+        world.NextKillerType = now + 2
+        world.KillerType = tostring(ReadAttribute(killerCharacter, "MorphedKiller") or "")
     end
 end
 
@@ -2193,10 +2012,7 @@ do
         return nil
     end
 
-    local lastZombiePosAt = 0
-    local function UpdateZombiePositions(now)
-        if now - lastZombiePosAt < 0.033 then return end
-        lastZombiePosAt = now
+    local function UpdateZombiePositions()
         for i = 1, #zombieList do
             local zombie = zombieList[i]
             local parts = zombie.Parts
@@ -2250,13 +2066,8 @@ do
     SpawnLoop("Map entities", function()
         local known, firstSeen = {}, {}
         local mapAddress
-        local prevWantTraps, prevWantZombies = false, false
         while Running() do
             local wantTraps, wantZombies = bTrapESP, bZombieESP
-            if (wantTraps and not prevWantTraps) or (wantZombies and not prevWantZombies) then
-                table.clear(known); table.clear(firstSeen)
-            end
-            prevWantTraps, prevWantZombies = wantTraps, wantZombies
             if not wantTraps and #trapList > 0 then table.clear(traps); trapList = {} end
             if not wantZombies and #zombieList > 0 then table.clear(zombies); zombieList = {} end
             local map = (wantTraps or wantZombies) and isrbxactive() and workspace:FindFirstChild("Map")
@@ -2375,7 +2186,7 @@ do
             end
         end
         if bZombieESP and #zombieList > 0 then
-            UpdateZombiePositions(tick())
+            UpdateZombiePositions()
             for z = 1, #zombieList do
                 local zombie = zombieList[z]
                 local coords = zombie.Coords
@@ -2473,7 +2284,7 @@ do
     if isfile(style.File) then
         local x, y, w = string.match(readfile(style.File), "(%-?%d+) (%-?%d+) (%d+)")
         if x then
-            local cam = world.GetCamera(tick())
+            local cam = workspace.CurrentCamera
             local vp = cam and cam.ViewportSize
             local maxX = if vp and vp.X > 100 then vp.X - 100 else 1800
             local maxY = if vp and vp.Y > 100 then vp.Y - 60 else 1000
@@ -2667,9 +2478,8 @@ do
 
     local function ReadNextAttribute()
         local killer = world.KillerCharacter
-        local killerAddr = world.KillerAddr
-        if killerAddr ~= hud.KillerAddr or world.KillerType ~= hud.KillerType then
-            hud.KillerAddr, hud.KillerType, hud.Values, hud.Misses, hud.ReadIndex = killerAddr, world.KillerType, {}, {}, 0
+        if killer ~= hud.Killer or world.KillerType ~= hud.KillerType then
+            hud.Killer, hud.KillerType, hud.Values, hud.ReadIndex = killer, world.KillerType, {}, 0
             local shownList = {}
             for _, shown in style.KillerAttributes[world.KillerType] or {} do shownList[#shownList + 1] = shown end
             hud.Shown = shownList
@@ -2677,17 +2487,7 @@ do
         if not killer or #hud.Shown == 0 then return end
         hud.ReadIndex = hud.ReadIndex % #hud.Shown + 1
         local shown = hud.Shown[hud.ReadIndex]
-        local attr = shown.Attribute
-        local misses = hud.Misses and hud.Misses[attr] or 0
-        if misses >= 2 and (misses % 4) ~= 0 then
-            hud.Misses[attr] = misses + 1
-            return
-        end
-        local val = ReadAttribute(killer, attr)
-        hud.Values[attr] = val
-        if hud.Misses then
-            hud.Misses[attr] = if val == nil then (misses + 1) else 0
-        end
+        hud.Values[shown.Attribute] = ReadAttribute(killer, shown.Attribute)
     end
 
     local function HandleMouse()
@@ -2726,9 +2526,8 @@ do
 
     local function ReadPerks(now)
         local killer = world.KillerCharacter
-        local killerAddr = world.KillerAddr
-        if killerAddr ~= hud.PerkKillerAddr then
-            hud.PerkKillerAddr, hud.Perks, hud.NextPerks = killerAddr, {}, 0
+        if killer ~= hud.PerkKiller then
+            hud.PerkKiller, hud.Perks, hud.NextPerks = killer, {}, 0
         end
         if killer and now >= hud.NextPerks then
             hud.NextPerks = now + 5
@@ -2747,11 +2546,11 @@ do
     UpdateInfoHud = function(now)
         ReadPerks(now)
         if now >= hud.NextRead then
-            hud.NextRead = now + 0.25
+            hud.NextRead = now + 0.08
             ReadNextAttribute()
         end
         if now >= hud.NextKiller then
-            hud.NextKiller = NextSlot(now, 0.42)
+            hud.NextKiller = NextSlot(now, 0.37)
             RefreshLines(now)
         end
     end
@@ -2932,8 +2731,9 @@ end
 -- Gift ESP (dirty-checked boxes/arrows, zero per-frame closures)
 local UpdateGifts, RenderGifts
 do
-    local gifts, marks, modelCache = {}, {}, {}
+    local gifts, marks = {}, {}
     local nextScan = 0
+    local scanInterval = 0.5
     local giftMaxDistanceSq = 1000 * 1000
     local bgColor = Color3.fromRGB(15, 15, 18)
     local giftMovingColor = Color3.fromRGB(255, 70, 70)
@@ -2946,15 +2746,7 @@ do
         return string.find(name, "gift", 1, true) and not string.find(name, "fake", 1, true) and not string.find(name, "emote", 1, true)
     end
 
-    local function GiftInfo(model, addr, seenModels)
-        seenModels[addr] = true
-        local cached = modelCache[addr]
-        if cached and cached.Part then
-            local ok, pos = pcall(ReadPartPos, cached.Part)
-            if ok and pos then
-                return cached.Part, pos, cached.HalfH
-            end
-        end
+    local function GiftInfo(model)
         local handle = model:FindFirstChild("GiftHandle")
         local fallback
         local halfH = 0.78
@@ -2969,9 +2761,6 @@ do
             end
         end
         local part = handle or fallback
-        if part then
-            modelCache[addr] = {Part = part, HalfH = halfH}
-        end
         return part, part and part.Position, halfH
     end
 
@@ -3017,64 +2806,46 @@ do
     local giftList = {}
     UpdateGifts = function(map, now)
         if now < nextScan then return end
-        nextScan = if bGiftESP then NextSlot(now, 0.33) else (now + 1.5)
+        nextScan = now + scanInterval
         local origin = world.LocalRoot and world.LocalRoot.Position
         if not origin then
-            local cam = world.GetCamera(now)
-            local cf = cam and cam.CFrame
-            origin = cf and cf.Position
+            local cam = workspace.CurrentCamera
+            origin = cam and cam.CFrame.Position
         end
         local ox, oy, oz
         if origin then ox, oy, oz = origin.X, origin.Y, origin.Z end
-        if now - giftFolderCheckedAt > 2.0 then
+        if now - giftFolderCheckedAt > 1.5 then
             giftFolderCheckedAt = now
             giftFolder = FindGiftFolder(map)
         end
-        local found, list, seenModels = {}, {}, {}
+        local found, list = {}, {}
         if giftFolder then
             local kids = giftFolder:GetChildren()
             for i = 1, #kids do
                 local child = kids[i]
-                local addr = child.Address
-                if Valid(addr) and (modelCache[addr] or (child.ClassName == "Model" and IsGift(child.Name))) then
-                    local part, position, halfH = GiftInfo(child, addr, seenModels)
-                    AddGift(found, addr, part, position, ox, oy, oz, halfH, false, now)
+                if child.ClassName == "Model" and IsGift(child.Name) then
+                    local part, position, halfH = GiftInfo(child)
+                    AddGift(found, child.Address, part, position, ox, oy, oz, halfH, false, now)
                 end
             end
         end
-        local plist = world.PlayerList
-        for p = 1, #plist do
-            local character = plist[p].Character
+        local plrs = Players:GetPlayers()
+        for p = 1, #plrs do
+            local character = plrs[p].Character
             if character then
                 local kids = character:GetChildren()
                 for i = 1, #kids do
                     local child = kids[i]
-                    local addr = child.Address
-                    if Valid(addr) then
-                        local cached = modelCache[addr]
-                        if cached then
-                            local part, position, halfH = GiftInfo(child, addr, seenModels)
-                            AddGift(found, addr, part, position, ox, oy, oz, halfH, true, now)
-                        else
-                            local class = child.ClassName
-                            if class == "Model" and IsGift(child.Name) then
-                                local part, position, halfH = GiftInfo(child, addr, seenModels)
-                                AddGift(found, addr, part, position, ox, oy, oz, halfH, true, now)
-                            elseif class == "Tool" and IsGift(child.Name) then
-                                local handle = child:FindFirstChild("Handle")
-                                if handle then
-                                    seenModels[addr] = true
-                                    modelCache[addr] = {Part = handle, HalfH = 0.78}
-                                end
-                                AddGift(found, addr, handle, handle and handle.Position, ox, oy, oz, 0.78, true, now)
-                            end
-                        end
+                    local class = child.ClassName
+                    if class == "Model" and IsGift(child.Name) then
+                        local part, position, halfH = GiftInfo(child)
+                        AddGift(found, child.Address, part, position, ox, oy, oz, halfH, true, now)
+                    elseif class == "Tool" and IsGift(child.Name) then
+                        local handle = child:FindFirstChild("Handle")
+                        AddGift(found, child.Address, handle, handle and handle.Position, ox, oy, oz, 0.78, true, now)
                     end
                 end
             end
-        end
-        for addr in pairs(modelCache) do
-            if not seenModels[addr] then modelCache[addr] = nil end
         end
         for _, g in pairs(found) do list[#list + 1] = g end
         gifts, giftList = found, list
@@ -3278,61 +3049,46 @@ do
 end
 
 -- Hide flashlight blind
-world.Blind = {NextLookup = 0, NextStep = 0, Hidden = false, OverlayHidden = false, Enabled = false, Effects = {}, EffectHidden = {false, false}}
+world.Blind = {NextLookup = 0, NextStep = 0, Hidden = false, OverlayHidden = false, Enabled = false, Effects = {}}
 do
     local blind = world.Blind
     local postEffectEnabledOffset = 0xF0
-    local cachedGui, cachedGuiAddr
 
     function blind.Restore()
-        local sameServer = guard.SameServer()
-        if sameServer then
-            if blind.Hidden and blind.Address and Valid(blind.Address) then
-                memory_write("byte", blind.Address + visibleOffset, 1)
-            end
-            if blind.OverlayHidden and blind.OverlayAddress and Valid(blind.OverlayAddress) then
-                memory_write("byte", blind.OverlayAddress + visibleOffset, 1)
-            end
-            for i = 1, 2 do
-                local addr = blind.Effects[i]
-                if blind.EffectHidden[i] and addr and Valid(addr) then
-                    memory_write("byte", addr + postEffectEnabledOffset, 1)
-                end
-            end
+        if blind.Hidden and blind.Address and guard.SameServer() then
+            memory_write("byte", blind.Address + visibleOffset, 1)
+        end
+        if blind.OverlayHidden and blind.OverlayAddress and guard.SameServer() then
+            memory_write("byte", blind.OverlayAddress + visibleOffset, 1)
         end
         blind.Hidden = false
         blind.OverlayHidden = false
-        blind.EffectHidden[1], blind.EffectHidden[2] = false, false
         table.clear(blind.Effects)
     end
     _G.MatchaVDBlindRestore = blind.Restore
 
     local function Lookup(now)
-        blind.NextLookup = now + 1.0
-        if not cachedGui or not Valid(cachedGuiAddr) or cachedGui.Address ~= cachedGuiAddr then
-            cachedGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-            cachedGuiAddr = cachedGui and cachedGui.Address
-        end
-        local hud = cachedGui and cachedGui:FindFirstChild("Slasher")
+        blind.NextLookup = now + 0.5
+        local gui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+        local hud = gui and gui:FindFirstChild("Slasher")
         local container = hud and hud:FindFirstChild("Blind")
         local overlay = container and container:FindFirstChild("Overlay")
         local address = container and container.Address
         if address ~= blind.Address then blind.Address, blind.Hidden = address, false end
         local overlayAddr = overlay and overlay.Address
         if overlayAddr ~= blind.OverlayAddress then blind.OverlayAddress, blind.OverlayHidden = overlayAddr, false end
-        local cam = world.GetCamera(now)
+        local cam = workspace.CurrentCamera
         if cam then
             local e1 = cam:FindFirstChild("FlashBlindBlur")
             local e2 = cam:FindFirstChild("FlashBlindColor")
-            local a1, a2 = e1 and e1.Address or nil, e2 and e2.Address or nil
-            if a1 ~= blind.Effects[1] then blind.Effects[1], blind.EffectHidden[1] = a1, false end
-            if a2 ~= blind.Effects[2] then blind.Effects[2], blind.EffectHidden[2] = a2, false end
+            blind.Effects[1] = e1 and e1.Address or nil
+            blind.Effects[2] = e2 and e2.Address or nil
         end
     end
 
     function blind.Step(now)
         if not blind.Enabled then
-            if blind.Hidden or blind.OverlayHidden or blind.EffectHidden[1] or blind.EffectHidden[2] or blind.Effects[1] or blind.Effects[2] then
+            if blind.Hidden or blind.OverlayHidden or blind.Effects[1] or blind.Effects[2] then
                 blind.Restore()
             end
             return
@@ -3352,7 +3108,6 @@ do
             local addr = blind.Effects[i]
             if addr and Valid(addr) and memory_read("byte", addr + postEffectEnabledOffset) == 1 then
                 memory_write("byte", addr + postEffectEnabledOffset, 0)
-                blind.EffectHidden[i] = true
             end
         end
     end
@@ -3367,7 +3122,7 @@ local function Render()
     local scanning = vault.Scanning
     local giftActive = not scanning and bGiftESP and world.GiftCount > 0
     local hudActive = not scanning and bInfoHud
-    local daggerActive = not scanning and WantDaggerWork()
+    local daggerActive = not scanning and (bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and world.KillerType == "Veil"))
     local etaActive = not scanning and bGenRepairEta and world.HasRisingGen
     local mapEntActive = not scanning and HasMapEntities()
     local any3D = not scanning and (
@@ -3464,12 +3219,11 @@ local function Render()
     prevUsedTriangles, prevUsedLines, prevUsedTexts = usedTriangles, usedLines, usedTexts
 end
 
--- Main collector loop (10 Hz, phase-staggered so collectors never spike on the same tick)
-local SyncUI, PollSkillTimers
+-- Main collector loop (10 Hz, non-blocking, instant round-end cleanup)
+local SyncUI
 SpawnLoop("Main", function()
     local map, mapAddress
     local nextMapCheck = 0
-    local nextTrackerStep = 0
     local mapWasEmpty = true
 
     ResetAllMapTrackers(0, true)
@@ -3483,16 +3237,16 @@ SpawnLoop("Main", function()
             local now = tick()
             if paused then
                 paused = false
-                nextMapCheck, world.NextRefresh, nextTrackerStep = 0, 0, 0
+                nextMapCheck, world.NextRefresh = 0, 0
             end
             if now >= world.NextRefresh then
-                world.NextRefresh = NextSlot(now, 0.0)
+                world.NextRefresh = NextSlot(now, 0)
                 if SyncUI then SyncUI() end
                 RefreshWorld(now)
                 now = tick()
             end
             if now >= nextMapCheck then
-                nextMapCheck = now + 1.0
+                nextMapCheck = now + 1
                 map = workspace:FindFirstChild("Map")
                 local address = map and map.Address
                 local isEmpty = not map or (#map:GetChildren() == 0)
@@ -3500,7 +3254,6 @@ SpawnLoop("Main", function()
                 if address ~= mapAddress or (isEmpty and not mapWasEmpty) then
                     mapAddress = address
                     world.HasRisingGen = false
-                    if ClearAnimCache then ClearAnimCache() end
                     ResetAllMapTrackers(now, true)
                 elseif not isEmpty and mapWasEmpty then
                     ResetAllMapTrackers(now, false)
@@ -3508,10 +3261,7 @@ SpawnLoop("Main", function()
                 mapWasEmpty = isEmpty
             end
             if not mapWasEmpty and map then
-                if now >= nextTrackerStep then
-                    nextTrackerStep = now + (if bPalletESP then 0.125 else 0.25)
-                    StepTrackersAndWindows(map, now)
-                end
+                StepTrackersAndWindows(map, now)
                 if bGiftESP or bInfoHud then
                     UpdateGifts(map, tick())
                 end
@@ -3526,7 +3276,7 @@ SpawnLoop("Main", function()
     end
 end)
 
--- Auto Skill Check (Heartbeat ~60 Hz sampling + dual Heartbeat/RenderStepped timer dispatch)
+-- Auto Skill Check (RenderStepped-driven, zero task.wait jitter, instant response)
 do
     local version = tostring(getrbxversion())
     local saved = _G.MatchaVDSkillLayout
@@ -3539,20 +3289,17 @@ do
         {Visible = visibleOffset, Rotation = visibleOffset - 0x19, Rises = 0},
         {Visible = visibleOffset, Rotation = 0xD0, Rises = 0},
     }
-    local cachedPlayerGui, cachedPlayerGuiAddr
-    local cachedPromptGui, cachedPromptGuiAddr
     local check, line, goal, trapPerfect, trapGoal
     local movedDt, nextFind = 0, 0
     local pressed, lastNeedle, lastGoal, step, movedAt, seenNeedle = false, nil, 0, 0, 0, nil
     local scan, nextScan, scanStartedFor = nil, 0, nil
-    local detectVisibleSince = nil
     local speedSamples, lastDir, lastStepAt, pendingDelay = {}, 0, 0, nil
     local fireAt, releaseAt = nil, nil
     local wasEnabled = false
 
     local function Angle(value) return value % 360 end
 
-    local function DetectLayout(now)
+    local function DetectLayout()
         local anyVisible = false
         for i = 1, #candidates do
             local candidate = candidates[i]
@@ -3572,41 +3319,20 @@ do
                     visibleOffsetUsed, guiRotationOffset = candidate.Visible, candidate.Rotation
                     _G.MatchaVDSkillLayout = {Version = version, Visible = visibleOffsetUsed, Rotation = guiRotationOffset}
                     lastNeedle = needle
-                    detectVisibleSince = nil
                     return true
                 end
             else
                 candidate.Rises, candidate.Last = 0, nil
             end
         end
-        if anyVisible then
-            detectVisibleSince = detectVisibleSince or now
-            if now - detectVisibleSince > 1.2 then
-                return false
-            end
-            return true
-        end
-        detectVisibleSince = nil
-        return false
+        return anyVisible
     end
 
     local function Find()
         local oldCheck, oldLine, oldGoal = check, line, goal
-        if not cachedPlayerGui or not Valid(cachedPlayerGuiAddr) or cachedPlayerGui.Address ~= cachedPlayerGuiAddr then
-            cachedPlayerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-            cachedPlayerGuiAddr = cachedPlayerGui and cachedPlayerGui.Address
-            cachedPromptGui, cachedPromptGuiAddr = nil, nil
-        end
-        if cachedPlayerGui and (not cachedPromptGui or not Valid(cachedPromptGuiAddr) or cachedPromptGui.Address ~= cachedPromptGuiAddr) then
-            cachedPromptGui = cachedPlayerGui:FindFirstChild("SkillCheckPromptGui")
-            cachedPromptGuiAddr = cachedPromptGui and cachedPromptGui.Address
-        end
-        check = cachedPromptGui and cachedPromptGui:FindFirstChild("Check")
-        if not check and cachedPlayerGui then
-            cachedPromptGui = cachedPlayerGui:FindFirstChild("SkillCheckPromptGui")
-            cachedPromptGuiAddr = cachedPromptGui and cachedPromptGui.Address
-            check = cachedPromptGui and cachedPromptGui:FindFirstChild("Check")
-        end
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        gui = gui and gui:FindFirstChild("SkillCheckPromptGui")
+        check = gui and gui:FindFirstChild("Check")
         line = check and check:FindFirstChild("Line")
         goal = check and check:FindFirstChild("Goal")
         trapPerfect = check and check:FindFirstChild("TrapPerfect")
@@ -3690,9 +3416,8 @@ do
         end
     end
 
-    PollSkillTimers = function(now)
-        if not releaseAt and not fireAt then return end
-        now = now or tick()
+    connections[#connections + 1] = RunService.RenderStepped:Connect(function()
+        local now = tick()
         if releaseAt and now >= releaseAt then
             releaseAt = nil
             keyrelease(0x20)
@@ -3703,17 +3428,12 @@ do
                 FireSpaceNow(now)
             end
         end
-    end
-
-    connections[#connections + 1] = RunService.Heartbeat:Connect(function()
-        local now = tick()
-        PollSkillTimers(now)
         if not bAutoSkillCheck then
             if wasEnabled then
                 wasEnabled = false
                 check, line, goal, trapPerfect, trapGoal, nextFind = nil, nil, nil, nil, nil, 0
                 pressed, lastNeedle, lastGoal, step, lastDir, pendingDelay = false, nil, 0, 0, 0, nil
-                fireAt, detectVisibleSince = nil, nil
+                fireAt = nil
                 table.clear(speedSamples)
             end
             return
@@ -3722,15 +3442,15 @@ do
         if not Running() or not isrbxactive() then return end
 
         local dt = now - lastStepAt
-        if lastNeedle == nil and not (check and line and goal) and dt < 0.2 then return end
+        if lastNeedle == nil and not (check and line and goal) and dt < 0.05 then return end
         lastStepAt = now
 
         if now >= nextFind then
-            nextFind = now + (if check and line and goal then 0.35 else 0.2)
+            nextFind = now + (if lastNeedle == nil then 0.05 else 0.2)
             Find()
         end
         if check and line and goal and not guiRotationOffset then
-            if DetectLayout(now) then return end
+            if DetectLayout() then return end
             if now >= nextScan then
                 nextScan = now + 0.08
                 ScanRotation()
@@ -3749,7 +3469,7 @@ do
             end
             if visibleOffsetUsed and visibleNow and needle ~= 0 and now - movedAt > 2.5 then
                 _G.MatchaVDSkillLayout = nil
-                visibleOffsetUsed, guiRotationOffset, detectVisibleSince = nil, nil, nil
+                visibleOffsetUsed, guiRotationOffset = nil, nil
                 for i = 1, #candidates do candidates[i].Rises, candidates[i].Last = 0, nil end
                 pressed, lastNeedle, step, lastDir, movedAt, seenNeedle, pendingDelay, fireAt = false, nil, 0, 0, now, nil, nil, nil
                 table.clear(speedSamples)
@@ -3797,19 +3517,19 @@ do
             else
                 pressed, lastNeedle, step, lastDir = false, nil, 0, 0
                 table.clear(speedSamples)
-                if not visibleNow and visibleOffsetUsed then DetectLayout(now) end
+                if not visibleNow and visibleOffsetUsed then DetectLayout() end
             end
         end
     end)
 end
 
--- Dagger Aim updater (Heartbeat-driven ~60 Hz only when Veil is present, zero overhead otherwise)
+-- Dagger Aim updater (Heartbeat-driven ~60 Hz when active, zero jitter, instant return when off)
 if activeAnimationsOffset and trackAnimationOffset and animationIdOffset then
     local lastDaggerStep = 0
     local daggerPaused = true
     local daggerInterval = 1 / 60
     connections[#connections + 1] = RunService.Heartbeat:Connect(function()
-        if not WantDaggerWork() then
+        if not (bDaggerTrajectory or world.VeilAim.Enabled or (bVeilCrosshair and world.KillerType == "Veil")) then
             daggerPaused = true
             return
         end
@@ -3822,7 +3542,7 @@ if activeAnimationsOffset and trackAnimationOffset and animationIdOffset then
         lastDaggerStep = now
         local active = UpdateDaggerAim(now, daggerPaused)
         daggerPaused = false
-        daggerInterval = if active then (1 / 60) else 0.08
+        daggerInterval = if active then (1 / 60) else 0.2
     end)
 end
 
@@ -3970,13 +3690,12 @@ do
             popup.Text = "Scanning memory for always fast vault\nESP is turned off for a few seconds."
             allDrawings[#allDrawings + 1] = popup
         end
-        local camera = world.GetCamera(tick())
+        local camera = workspace.CurrentCamera
         local size = camera and camera.ViewportSize
         if size then popup.Position = Vector2.new(math.floor(size.X * 0.5), math.floor(size.Y * 0.5 - 40)) end
         popup.Visible = true
         task.wait(0.25)
-        local ok, scanned = pcall(Scan, FastValues())
-        entries = if ok then scanned else nil
+        entries = Scan(FastValues())
         session.Entries = entries
         if entries then SaveEntries(entries) end
         popup.Visible = false
@@ -3989,8 +3708,7 @@ do
             notify("Scan already in progress...", "Fast vault", 3)
             return
         end
-        local team = world.LocalTeam or TeamName(LocalPlayer)
-        if team ~= "Survivors" then
+        if TeamName(LocalPlayer) ~= "Survivors" then
             notify("You need to be a survivor to scan for always fast vault.", "Fast vault", 4)
             return
         end
@@ -4002,7 +3720,6 @@ do
     end
 
     SpawnLoop("Fast vault", function()
-        local nextVerify = 0
         while Running() do
             if requested then
                 requested = false
@@ -4015,19 +3732,6 @@ do
             end
             if entries then
                 local wanted = if vault.Enabled then FastValues() else gameDefaults
-                local now = tick()
-                if vault.Enabled and session.Written and now >= nextVerify then
-                    nextVerify = now + 3.0
-                    local first = entries[1]
-                    local addr = first and tonumber(first.addr)
-                    if addr and Valid(addr) then
-                        local ok, slots = pcall(readtbl, addr, 1)
-                        local slot = ok and type(slots) == "table" and slots[1]
-                        if type(slot) == "table" and slot.key == first.key and not Matches(slot.value, wanted[first.key]) then
-                            session.Written = nil
-                        end
-                    end
-                end
                 if not SameValues(session.Written, wanted) and Apply(entries, wanted) then
                     session.Written = table.clone(wanted)
                 end
@@ -4098,9 +3802,6 @@ if UI and UI.AddTab then
         }
         if not isfolder(cfgFolder) then makefolder(cfgFolder) end
         pcall(writefile, cfgFile, JsonEncode(data))
-    end
-    SaveOnUnload = function()
-        if configDirty then SaveConfig() end
     end
 
     local function LoadConfig()
@@ -4471,7 +4172,6 @@ end
 -- Render connection (uncapped 1:1 RenderStepped lockstep for 240/270+ Hz smoothness)
 local renderConn = RunService.RenderStepped:Connect(function()
     if not Running() then return end
-    if PollSkillTimers then PollSkillTimers() end
     if PollVaultKey then PollVaultKey() end
     Render()
 end)
